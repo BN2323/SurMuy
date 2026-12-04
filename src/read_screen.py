@@ -1,5 +1,6 @@
 """
-Screen OCR reader using the built-in Windows OCR engine (Windows.Media.Ocr).
+Screen OCR reader using the built-in Windows OCR engine (Windows.Media.Ocr),
+or Tesseract on Linux.
 
 Captures the screen (full, a specific monitor, or a region), runs OCR, and
 writes the recognized text to screen_text.txt so it can be read back.
@@ -14,47 +15,39 @@ Usage:
     python read_screen.py --list-langs     # list installed OCR languages
 """
 
+from __future__ import annotations
+
 import argparse
 import asyncio
 import os
+import shutil
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
-import mss
 from PIL import Image
 
-from winrt.windows.graphics.imaging import (
-    SoftwareBitmap,
-    BitmapPixelFormat,
-    BitmapAlphaMode,
-)
-from winrt.windows.media.ocr import OcrEngine
-from winrt.windows.globalization import Language
-from winrt.windows.storage.streams import Buffer
-
 from app_paths import APP_DIR
+from desktop import IS_WINDOWS, UI_FONT, grab_screen, hidden_process
+from desktop import notify as desktop_notify
+
+if IS_WINDOWS:
+    from winrt.windows.graphics.imaging import (
+        SoftwareBitmap,
+        BitmapPixelFormat,
+        BitmapAlphaMode,
+    )
+    from winrt.windows.media.ocr import OcrEngine
+    from winrt.windows.globalization import Language
+    from winrt.windows.storage.streams import Buffer
 
 OUTPUT_FILE = Path(os.environ.get("SCREEN_READER_DATA_DIR", APP_DIR)) / "screen_text.txt"
 
 
 def capture(monitor: int, region):
     """Capture the screen and return a PIL RGB image."""
-    with mss.mss() as sct:
-        if region is not None:
-            x, y, w, h = region
-            bbox = {"left": x, "top": y, "width": w, "height": h}
-            raw = sct.grab(bbox)
-        else:
-            # mss monitors: index 0 = all, 1 = primary, 2+ = others
-            mons = sct.monitors
-            if monitor < 0 or monitor >= len(mons):
-                raise SystemExit(
-                    f"Monitor {monitor} not available. "
-                    f"Valid: 0..{len(mons) - 1} (found {len(mons) - 1} display(s))."
-                )
-            raw = sct.grab(mons[monitor])
-        img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
-    return img
+    return grab_screen(monitor, region)
 
 
 def pick_region():
@@ -74,7 +67,7 @@ def pick_region():
     canvas.create_text(
         root.winfo_screenwidth() // 2, 40,
         text="Drag a box over the question, then release.  (Esc to cancel)",
-        fill="white", font=("Segoe UI", 16),
+        fill="white", font=(UI_FONT, 16),
     )
 
     start = {}
@@ -116,6 +109,8 @@ def pick_region():
 
 def notify(title, msg):
     """Tiny tray/balloon popup so you get feedback without a terminal."""
+    if desktop_notify(title, msg):
+        return
     try:
         import tkinter as tk
         t = tk.Tk()
@@ -125,13 +120,39 @@ def notify(title, msg):
         t.geometry(f"320x60+{sw-340}+40")
         t.configure(bg="#222")
         tk.Label(t, text=title, fg="#6cf", bg="#222",
-                 font=("Segoe UI", 11, "bold")).pack(anchor="w", padx=12, pady=(8, 0))
+                 font=(UI_FONT, 11, "bold")).pack(anchor="w", padx=12, pady=(8, 0))
         tk.Label(t, text=msg, fg="white", bg="#222",
-                 font=("Segoe UI", 10)).pack(anchor="w", padx=12)
+                 font=(UI_FONT, 10)).pack(anchor="w", padx=12)
         t.after(1400, t.destroy)
         t.mainloop()
     except Exception:
         pass
+
+
+TESSERACT_LANGUAGES = {"fr": "fra", "en": "eng", "de": "deu", "es": "spa", "it": "ita", "pt": "por",
+                       "nl": "nld", "ar": "ara", "ru": "rus", "zh": "chi_sim", "ja": "jpn"}
+
+
+def tesseract_languages():
+    executable = shutil.which("tesseract")
+    if not executable:
+        raise SystemExit("Tesseract is not installed. Install it with your package manager, "
+                         "for example: sudo pacman -S tesseract tesseract-data-eng tesseract-data-fra")
+    result = subprocess.run([executable, "--list-langs"], capture_output=True, text=True, timeout=20)
+    return executable, [line.strip() for line in result.stdout.splitlines()[1:] if line.strip()]
+
+
+def make_tesseract(lang):
+    """Pick an installed Tesseract language for a tag such as fr or en-US."""
+    executable, installed = tesseract_languages()
+    if not installed:
+        raise SystemExit("Tesseract has no language data. Install tesseract-data-eng (or another language).")
+    if lang:
+        code = TESSERACT_LANGUAGES.get(lang.split("-")[0].lower(), lang)
+        if code in installed:
+            return executable, code
+        print(f"[warn] OCR language '{lang}' not installed; using default.", file=sys.stderr)
+    return executable, "eng" if "eng" in installed else installed[0]
 
 
 async def pil_to_software_bitmap(img: Image.Image) -> SoftwareBitmap:
@@ -158,10 +179,14 @@ async def pil_to_software_bitmap(img: Image.Image) -> SoftwareBitmap:
 _ENGINE_CACHE = {}
 
 
-def make_engine(lang: str | None) -> OcrEngine:
+def make_engine(lang: str | None):
     key = lang or "__default__"
     if key in _ENGINE_CACHE:
         return _ENGINE_CACHE[key]
+    if not IS_WINDOWS:
+        engine = make_tesseract(lang)
+        _ENGINE_CACHE[key] = engine
+        return engine
     engine = None
     if lang:
         try:
@@ -187,6 +212,8 @@ def make_engine(lang: str | None) -> OcrEngine:
 
 async def run_ocr(img: Image.Image, lang: str | None) -> str:
     engine = make_engine(lang)
+    if not IS_WINDOWS:
+        return await asyncio.to_thread(run_tesseract, engine, img)
     bitmap = await pil_to_software_bitmap(img)
     result = await engine.recognize_async(bitmap)
     # Rebuild text line by line to preserve layout reasonably.
@@ -194,7 +221,27 @@ async def run_ocr(img: Image.Image, lang: str | None) -> str:
     return "\n".join(lines)
 
 
+def run_tesseract(engine, img):
+    executable, language = engine
+    with tempfile.TemporaryDirectory(prefix="surmuy-ocr-") as folder:
+        source = Path(folder) / "capture.png"
+        img.save(source)
+        result = subprocess.run([executable, str(source), "stdout", "-l", language, "--psm", "3"],
+                                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                timeout=60, **hidden_process())
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or "Tesseract could not read the image.")
+    lines = [line.rstrip() for line in result.stdout.splitlines()]
+    return "\n".join(line for line in lines if line.strip())
+
+
 def list_languages():
+    if not IS_WINDOWS:
+        _, installed = tesseract_languages()
+        print("Installed OCR languages:")
+        for code in installed:
+            print(f"  {code}")
+        return
     langs = OcrEngine.available_recognizer_languages
     print("Installed OCR languages:")
     for lang in langs:
@@ -202,7 +249,7 @@ def list_languages():
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Read the screen with Windows OCR.")
+    ap = argparse.ArgumentParser(description="Read the screen with OCR.")
     ap.add_argument("--monitor", type=int, default=1,
                     help="Monitor index (0=all, 1=primary, 2+=others). Default 1.")
     ap.add_argument("--region", type=int, nargs=4, metavar=("X", "Y", "W", "H"),

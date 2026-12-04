@@ -1,38 +1,31 @@
-"""Provider preferences and their Windows Credential Manager storage."""
+"""Provider preferences and their secure storage (Credential Manager or the system keyring)."""
 
 import json
+import re
 import threading
+import time
 import tkinter as tk
 from tkinter import ttk
 
-from pywintypes import error
-import win32cred
-
 from api_context import DEFAULT_CONTEXT_BUDGET, MAX_CONTEXT_BUDGET, MIN_CONTEXT_BUDGET, RESPONSE_RESERVE
-import win32timezone  # Imported by pywin32 when Credential Manager returns a timestamp.
-
-from vision_agents import ACCOUNT, API_KEY, PROVIDER_CHOICES, compatible_base, list_models
-from window_chrome import use_native_caption
+from credentials import STORE_NAME, describe_error, read_secret, write_secret
+from desktop import IS_WAYLAND, UI_FONT, PlatformError, semibold
+from inline_menu import InlineDropdown
+from theme import (ACCENT, BACKGROUND, BORDER, FIELD, FOREGROUND, HOVER, MINT, MUTED, OFFLINE, SELECTED,
+                   SURFACE, WARNING)
+from vision_agents import ACCOUNT, API_KEY, AUTOMATIC_MODEL, PROVIDER_CHOICES, compatible_base, list_models
+from window_chrome import modal_grab, set_tool_window, use_native_caption
 
 
 def read_record(name):
-    try:
-        record = win32cred.CredRead(f"Screen Reader/{name}", win32cred.CRED_TYPE_GENERIC)
-    except error as problem:
-        if problem.winerror == 1168:
-            return None
-        raise
-    blob = record["CredentialBlob"]
-    if isinstance(blob, bytes):
-        encoding = "utf-16-le" if blob[1:2] == b"\0" else "utf-8"
-        blob = blob.decode(encoding).rstrip("\0")
-    return json.loads(blob)
+    blob = read_secret(name)
+    return None if blob is None else json.loads(blob)
 
 
 def load_preferences(provider):
     saved = read_record(f"Providers/{provider}")
     if saved:
-        return saved
+        return supported_preferences(provider, saved)
 
     # Import existing key and model choices from the earlier provider labels.
     connections = {}
@@ -49,14 +42,33 @@ def load_preferences(provider):
     return None
 
 
+def supported_preferences(provider, saved):
+    """Drop connections this version no longer offers, such as the earlier Claude account sign-in."""
+    modes = PROVIDER_CHOICES[provider]
+    connections = {mode: connection for mode, connection in saved.get("connections", {}).items() if mode in modes}
+    if not connections:
+        return None
+    mode = saved.get("mode") if saved.get("mode") in connections else next(iter(connections))
+    return {**saved, "mode": mode, "connections": connections}
+
+
 def save_preferences(provider, preferences):
-    win32cred.CredWrite({
-        "Type": win32cred.CRED_TYPE_GENERIC,
-        "TargetName": f"Screen Reader/Providers/{provider}",
-        "CredentialBlob": json.dumps(preferences),
-        "Persist": win32cred.CRED_PERSIST_LOCAL_MACHINE,
-        "UserName": provider,
-    })
+    write_secret(f"Providers/{provider}", json.dumps(preferences), provider)
+
+
+KEY_PAGES = {
+    "OpenAI": "https://platform.openai.com/api-keys",
+    "Gemini": "https://aistudio.google.com/apikey",
+    "Claude": "https://platform.claude.com/settings/keys",
+    "Kimi": "https://platform.moonshot.ai/console/api-keys",
+    "DeepSeek": "https://platform.deepseek.com/api_keys",
+}
+MODE_TITLES = {ACCOUNT: "Account sign-in", API_KEY: "API key"}
+# Gemini's API-key tab is where Google sign-in lives, so it leads and is named for it.
+GEMINI_TITLES = {API_KEY: "Google sign-in", ACCOUNT: "Antigravity app"}
+# Google AI Studio keys; the Google sign-in flow picks one up from the clipboard.
+GEMINI_KEY = re.compile(r"AIza[0-9A-Za-z_\-]{30,60}")
+STATUS_COLORS = {"info": MUTED, "success": MINT, "error": WARNING}
 
 
 class ProviderSettings:
@@ -66,11 +78,14 @@ class ProviderSettings:
         self.on_saved = on_saved
         self.verified = None
         self.loading = False
+        self.key_watch = None
+        self.watch_deadline = 0
+        self.google_pending = False
         self.cancel = threading.Event()
-        self.window = tk.Toplevel(root)
+        self.window = tk.Toplevel(root, background=BACKGROUND)
         self.window.title("AI settings")
         self.window.transient(root)
-        self.window.attributes("-toolwindow", True)
+        set_tool_window(self.window)
         use_native_caption(self.window)
         self.window.resizable(False, False)
         self.window.protocol("WM_DELETE_WINDOW", self.close)
@@ -84,49 +99,105 @@ class ProviderSettings:
         self.context_budget = tk.StringVar(value=str(DEFAULT_CONTEXT_BUDGET))
         self.status = tk.StringVar()
 
-        panel = ttk.Frame(self.window, padding=16)
-        panel.pack(fill="both", expand=True)
-        ttk.Label(panel, text="Provider").pack(anchor="w")
-        self.provider_box = ttk.Combobox(panel, values=tuple(PROVIDER_CHOICES), state="readonly",
-                                         textvariable=self.provider, width=40)
-        self.provider_box.pack(fill="x", pady=(3, 8))
-        self.provider_box.bind("<<ComboboxSelected>>", self.change_provider)
+        body = tk.Frame(self.window, background=BACKGROUND)
+        body.pack(fill="both", expand=True)
+        self.sidebar = tk.Frame(body, background=SURFACE, padx=8, pady=12, width=170)
+        self.sidebar.pack(side="left", fill="y")
+        self.sidebar.pack_propagate(False)
+        tk.Label(self.sidebar, text="PROVIDERS", font=semibold(8), anchor="w", background=SURFACE,
+                 foreground=MUTED).pack(fill="x", padx=8, pady=(0, 6))
+        self.provider_rows = {}
+        for provider in PROVIDER_CHOICES:
+            self.provider_rows[provider] = self.sidebar_row(provider)
+
+        panel = ttk.Frame(body, padding=(20, 16, 20, 12))
+        panel.pack(side="left", fill="both", expand=True)
+        ttk.Frame(panel, width=360, height=0).pack()  # Keeps the form a steady width.
+        self.title_label = tk.Label(panel, font=semibold(14), anchor="w", background=BACKGROUND,
+                                    foreground=FOREGROUND)
+        self.title_label.pack(fill="x")
+        summary = tk.Frame(panel, background=BACKGROUND)
+        summary.pack(fill="x", pady=(2, 14))
+        self.summary_dot = tk.Canvas(summary, width=8, height=8, background=BACKGROUND, highlightthickness=0)
+        self.summary_mark = self.summary_dot.create_oval(0, 0, 8, 8, fill=OFFLINE, outline="")
+        self.summary_dot.pack(side="left", padx=(1, 7))
+        self.summary_label = tk.Label(summary, font=(UI_FONT, 9), anchor="w", background=BACKGROUND,
+                                      foreground=MUTED)
+        self.summary_label.pack(side="left", fill="x")
+
         self.mode_form = ttk.Frame(panel)
-        ttk.Label(self.mode_form, text="Connection").pack(anchor="w")
-        self.mode_box = ttk.Combobox(self.mode_form, state="readonly", textvariable=self.mode)
-        self.mode_box.pack(fill="x", pady=(3, 8))
-        self.mode_box.bind("<<ComboboxSelected>>", self.change_mode)
+        self.field_label(self.mode_form, "CONNECTION")
+        segments = tk.Frame(self.mode_form, background=BORDER, padx=1, pady=1)
+        segments.pack(fill="x", pady=(0, 12))
+        self.mode_buttons = {}
+        for mode in (ACCOUNT, API_KEY):
+            button = tk.Button(segments, text=MODE_TITLES[mode], font=semibold(9), relief="flat",
+                               borderwidth=0, highlightthickness=0, cursor="hand2", pady=6,
+                               command=lambda mode=mode: self.pick_mode(mode))
+            button.pack(side="left", fill="x", expand=True)
+            self.mode_buttons[mode] = button
+
+        self.url_form = ttk.Frame(panel)
+        self.field_label(self.url_form, "BASE URL")
+        self.url_entry = ttk.Entry(self.url_form, textvariable=self.base_url)
+        self.url_entry.pack(fill="x", pady=(0, 3))
+        ttk.Label(self.url_form, text="Any OpenAI-compatible server. HTTPS, or HTTP on this computer.",
+                  style="Muted.TLabel", wraplength=340, justify="left").pack(anchor="w", pady=(0, 10))
 
         self.key_form = ttk.Frame(panel)
-        self.key_label = ttk.Label(self.key_form, text="API key")
-        self.key_label.pack(anchor="w")
-        self.key_entry = ttk.Entry(self.key_form, textvariable=self.key, show="•")
-        self.key_entry.pack(fill="x", pady=(3, 8))
-        self.url_form = ttk.Frame(panel)
-        ttk.Label(self.url_form, text="OpenAI-compatible base URL").pack(anchor="w")
-        self.url_entry = ttk.Entry(self.url_form, textvariable=self.base_url)
-        self.url_entry.pack(fill="x", pady=(3, 8))
+        self.key_label = self.field_label(self.key_form, "API KEY")
+        key_row = ttk.Frame(self.key_form)
+        key_row.pack(fill="x")
+        self.key_entry = ttk.Entry(key_row, textvariable=self.key, show="•")
+        self.key_entry.pack(side="left", fill="x", expand=True)
+        self.reveal_button = ttk.Button(key_row, text="Show", width=5, style="Quiet.TButton",
+                                        command=self.toggle_key)
+        self.reveal_button.pack(side="left", padx=(6, 0))
+        key_help = ttk.Frame(self.key_form)
+        key_help.pack(fill="x", pady=(3, 10))
+        self.key_hint = ttk.Label(key_help, style="Muted.TLabel")
+        self.key_hint.pack(side="left")
+        self.key_link = tk.Label(key_help, text="Get a key ↗", font=(UI_FONT, 9), cursor="hand2",
+                                 background=BACKGROUND, foreground=ACCENT)
+        self.key_link.bind("<Button-1>", lambda event: self.open_key_page())
+
+        self.account_form = ttk.Frame(panel)
+        self.account_hint = ttk.Label(self.account_form, style="Muted.TLabel", wraplength=340, justify="left")
+        self.account_hint.pack(anchor="w", pady=(0, 8))
 
         self.provider_actions = ttk.Frame(panel)
-        self.provider_actions.pack(fill="x", pady=(0, 8))
+        self.provider_actions.pack(fill="x", pady=(0, 14))
         self.load_button = ttk.Button(self.provider_actions, text="Load models", command=self.fetch_models)
         self.load_button.pack(side="left")
-        self.login_button = ttk.Button(self.provider_actions,
+        self.login_button = ttk.Button(self.provider_actions, style="Accent.TButton",
                                        command=lambda: self.fetch_models(connect=True))
-        ttk.Label(panel, text="Model").pack(anchor="w")
-        self.model_box = ttk.Combobox(panel, textvariable=self.model)
-        self.model_box.pack(fill="x", pady=(3, 8))
+
+        self.model_form = ttk.Frame(panel)
+        self.model_form.pack(fill="x")
+        self.field_label(self.model_form, "MODEL")
+        self.model_box = ttk.Combobox(self.model_form, textvariable=self.model)
+        self.model_box.pack(fill="x", pady=(0, 10))
+        if IS_WAYLAND:
+            # The stock dropdown is a popup window GNOME can cover; list the models in here.
+            self.model_dropdown = InlineDropdown(self.model_box, {
+                "field": FIELD, "border": BORDER, "foreground": FOREGROUND, "selected": SELECTED})
         self.budget_form = ttk.Frame(panel)
-        ttk.Label(self.budget_form, text="Context budget (tokens)").pack(side="left")
-        ttk.Entry(self.budget_form, textvariable=self.context_budget, width=9).pack(side="right")
-        self.status_label = ttk.Label(panel, textvariable=self.status, style="Muted.TLabel", wraplength=340)
-        self.status_label.pack(anchor="w", fill="x", pady=(0, 10))
-        actions = ttk.Frame(panel)
-        actions.pack(fill="x")
-        self.remove_button = ttk.Button(actions, style="Quiet.TButton", command=self.remove)
+        ttk.Label(self.budget_form, text="Context budget").pack(side="left")
+        ttk.Label(self.budget_form, text="tokens", style="Muted.TLabel").pack(side="right", padx=(6, 0))
+        ttk.Entry(self.budget_form, textvariable=self.context_budget, width=9, justify="right").pack(side="right")
+        self.status_label = tk.Label(panel, textvariable=self.status, font=(UI_FONT, 9), anchor="w",
+                                     justify="left", wraplength=340, background=BACKGROUND, foreground=MUTED)
+        self.status_label.pack(anchor="w", fill="x", pady=(2, 0))
+
+        footer = tk.Frame(self.window, background=SURFACE, padx=16, pady=10)
+        footer.pack(fill="x")
+        tk.Frame(self.window, background=BORDER, height=1).pack(fill="x", before=footer)
+        self.remove_button = ttk.Button(footer, style="Quiet.TButton", command=self.remove)
         self.remove_button.pack(side="left")
-        self.save_button = ttk.Button(actions, text="Save", style="Accent.TButton", command=self.save)
+        self.save_button = ttk.Button(footer, text="Save", style="Accent.TButton", command=self.save)
         self.save_button.pack(side="right")
+        ttk.Button(footer, text="Cancel", style="Quiet.TButton", command=self.close).pack(side="right", padx=(0, 8))
+        self.window.bind("<Return>", lambda event: self.save() if self.window.focus_get() is not self.model_box else None)
         self.key.trace_add("write", self.input_changed)
         self.base_url.trace_add("write", self.input_changed)
         self.model.trace_add("write", self.update_save_button)
@@ -135,10 +206,120 @@ class ProviderSettings:
 
         self.window.update_idletasks()
         x = root.winfo_rootx() + (root.winfo_width() - self.window.winfo_reqwidth()) // 2
-        y = root.winfo_rooty() + 10
+        y = max(0, root.winfo_rooty() + root.winfo_height() - self.window.winfo_reqheight())
+        x = max(0, min(x, self.window.winfo_screenwidth() - self.window.winfo_reqwidth()))
         self.window.geometry(f"+{x}+{y}")
-        self.window.grab_set()
-        self.provider_box.focus_set()
+        modal_grab(self.window)
+        (self.key_entry if self.mode.get() == API_KEY else self.provider_rows[self.provider.get()][0]).focus_set()
+
+    # Layout helpers
+
+    def field_label(self, parent, text):
+        label = tk.Label(parent, text=text, font=semibold(8), anchor="w", background=BACKGROUND,
+                         foreground=MUTED)
+        label.pack(fill="x", pady=(0, 4))
+        return label
+
+    def sidebar_row(self, provider):
+        row = tk.Frame(self.sidebar, cursor="hand2", takefocus=1, highlightthickness=1,
+                       highlightcolor=ACCENT)
+        row.pack(fill="x", pady=1)
+        dot = tk.Canvas(row, width=8, height=8, highlightthickness=0)
+        mark = dot.create_oval(0, 0, 8, 8, outline="")
+        dot.pack(side="left", padx=(8, 9))
+        name = tk.Label(row, text=provider, font=semibold(10), anchor="w")
+        name.pack(side="left", fill="x", expand=True, pady=7)
+        parts = (row, dot, name)
+        for widget in parts:
+            widget.bind("<Button-1>", lambda event: self.pick_provider(provider))
+            widget.bind("<Enter>", lambda event: self.paint_row(provider, hover=True))
+            widget.bind("<Leave>", lambda event: self.paint_row(provider))
+        for key in ("<Return>", "<space>"):
+            row.bind(key, lambda event: self.pick_provider(provider) or "break")
+        row.bind("<Up>", lambda event: self.step_provider(provider, -1))
+        row.bind("<Down>", lambda event: self.step_provider(provider, 1))
+        return row, dot, mark, name
+
+    def provider_saved(self, provider):
+        profile = self.profiles.get(provider, {})
+        return any(connection.get("model") for connection in profile.get("connections", {}).values())
+
+    def paint_row(self, provider, hover=False):
+        row, dot, mark, name = self.provider_rows[provider]
+        selected = provider == self.provider.get()
+        color = SELECTED if selected else HOVER if hover and not self.loading else SURFACE
+        for widget in (row, dot, name):
+            widget.configure(background=color)
+        row.configure(highlightbackground=color)
+        name.configure(foreground=FOREGROUND if selected or not self.loading else MUTED)
+        dot.itemconfigure(mark, fill=MINT if self.provider_saved(provider) else OFFLINE)
+
+    def paint_sidebar(self):
+        for provider in self.provider_rows:
+            self.paint_row(provider)
+
+    def paint_modes(self):
+        for mode, button in self.mode_buttons.items():
+            selected = mode == self.mode.get()
+            titles = GEMINI_TITLES if self.provider.get() == "Gemini" else MODE_TITLES
+            button.configure(text=titles[mode], background=ACCENT if selected else FIELD,
+                             foreground="#142333" if selected else FOREGROUND,
+                             activebackground="#c0e1ff" if selected else HOVER,
+                             activeforeground="#142333" if selected else FOREGROUND,
+                             state="disabled" if self.loading else "normal",
+                             disabledforeground="#142333" if selected else MUTED)
+
+    def update_summary(self):
+        provider = self.provider.get()
+        self.title_label.configure(text=provider)
+        profile = self.profiles.get(provider, {})
+        connection = profile.get("connections", {}).get(profile.get("mode"), {})
+        if connection.get("model"):
+            model = "Automatic" if connection["model"] == AUTOMATIC_MODEL else connection["model"]
+            text = f"Connected · {MODE_TITLES.get(profile['mode'], profile['mode'])} · {model}"
+            self.summary_dot.itemconfigure(self.summary_mark, fill=MINT)
+        else:
+            text = "Not set up yet"
+            self.summary_dot.itemconfigure(self.summary_mark, fill=OFFLINE)
+        self.summary_label.configure(text=text)
+
+    def set_status(self, text, kind="info"):
+        self.status.set(text)
+        self.status_label.configure(foreground=STATUS_COLORS[kind])
+
+    # Choices
+
+    def pick_provider(self, provider):
+        if self.loading or provider == self.provider.get():
+            return
+        self.provider.set(provider)
+        self.change_provider()
+        self.provider_rows[provider][0].focus_set()
+        self.window.update_idletasks()
+        self.window.geometry("")  # Fit the new form; fields differ between providers.
+
+    def step_provider(self, provider, step):
+        names = list(PROVIDER_CHOICES)
+        target = names[(names.index(provider) + step) % len(names)]
+        self.pick_provider(target)
+        return "break"
+
+    def pick_mode(self, mode):
+        if self.loading or mode == self.mode.get():
+            return
+        self.mode.set(mode)
+        self.change_mode()
+
+    def toggle_key(self):
+        hidden = self.key_entry.cget("show") != ""
+        self.key_entry.configure(show="" if hidden else "•")
+        self.reveal_button.configure(text="Hide" if hidden else "Show")
+
+    def open_key_page(self):
+        page = KEY_PAGES.get(self.provider.get())
+        if page:
+            import webbrowser
+            webbrowser.open(page)
 
     def saved_connection(self):
         return self.profiles.get(self.provider.get(), {}).get("connections", {}).get(self.mode.get(), {})
@@ -150,45 +331,79 @@ class ProviderSettings:
     def change_provider(self, _event=None):
         provider = self.provider.get()
         modes = tuple(PROVIDER_CHOICES[provider])
-        self.mode_box.configure(values=modes)
         if len(modes) > 1:
             self.mode_form.pack(fill="x", before=self.provider_actions)
         else:
             self.mode_form.pack_forget()
-        self.mode.set(self.profiles.get(provider, {}).get("mode", modes[0]))
+        first = API_KEY if provider == "Gemini" else modes[0]  # Google sign-in, no Antigravity needed
+        order = (API_KEY, ACCOUNT) if provider == "Gemini" else (ACCOUNT, API_KEY)
+        for mode in order:
+            self.mode_buttons[mode].pack_forget()
+        for mode in order:
+            self.mode_buttons[mode].pack(side="left", fill="x", expand=True)
+        self.mode.set(self.profiles.get(provider, {}).get("mode", first))
+        self.paint_sidebar()
+        self.update_summary()
         self.change_mode()
 
     def change_mode(self, _event=None):
         provider = self.provider.get()
         mode = self.mode.get()
         saved = self.saved_connection()
+        self.stop_key_watch()
         self.key.set("")
         self.base_url.set(saved.get("base_url", ""))
         self.model.set(saved.get("model", ""))
         self.remove_button.configure(text="Remove key" if mode == API_KEY else "Reset model")
         self.remove_button.state(["!disabled"] if saved else ["disabled"])
+        self.paint_modes()
         self.login_button.pack_forget()
-        self.key_form.pack_forget()
-        self.url_form.pack_forget()
+        self.load_button.pack_forget()
+        for form in (self.key_form, self.url_form, self.account_form):
+            form.pack_forget()
+        self.key_entry.configure(show="•")
+        self.reveal_button.configure(text="Show")
         custom = provider == "Custom API"
         self.model_box.configure(state="normal" if custom else "readonly")
         if mode == API_KEY:
-            self.budget_form.pack(fill="x", before=self.status_label, pady=(0, 8))
+            self.budget_form.pack(fill="x", before=self.status_label, pady=(0, 10))
             if custom:
                 self.url_form.pack(fill="x", before=self.provider_actions)
-            self.key_label.configure(text="API key (if required)" if custom else "API key")
+            self.key_label.configure(text="API KEY (IF REQUIRED)" if custom else
+                                     "API KEY · FILLED IN FOR YOU" if provider == "Gemini" else "API KEY")
             self.key_form.pack(fill="x", before=self.provider_actions)
-            self.status.set("Use Load models or enter a model ID." if custom else
-                            ("Saved key will be used." if saved.get("key") else
-                             "Paste your API key, then load models."))
+            self.key_hint.configure(text="Saved key kept unless you paste a new one." if saved.get("key") else
+                                    "Stored securely in " + STORE_NAME + ".")
+            if provider in KEY_PAGES:
+                self.key_link.pack(side="right")
+            else:
+                self.key_link.pack_forget()
+            if provider == "Gemini":
+                self.login_button.configure(text="Sign in with Google", command=self.sign_in_google)
+                self.login_button.pack(side="left")
+                self.load_button.pack(side="left", padx=(8, 0))
+                self.key_link.pack_forget()
+                self.set_status("Load models to change the model." if saved.get("key") else
+                                "Click Sign in with Google. No app to install.")
+            else:
+                self.load_button.pack(side="left")
+                self.set_status("Load models, or type a model ID." if custom else
+                                ("Load models to change the model." if saved.get("key") else
+                                 "Paste your API key, then load models."))
         else:
             self.budget_form.pack_forget()
-            label = "Sign in with Google" if provider == "Gemini" else "Sign in with ChatGPT"
-            self.login_button.configure(text=label)
-            self.login_button.pack(side="left", padx=(7, 0))
-            self.status.set("Checking your existing sign-in…" if provider == "Gemini" else
-                            "Use your local Codex sign-in, then load models.")
-            if provider == "Gemini":
+            account, tool = ("Gemini account", "Antigravity") if provider == "Gemini" else ("OpenAI account", "Codex")
+            self.account_hint.configure(text=f"Uses your {account} through the {tool} CLI on this computer. "
+                                             "Your browser opens if you need to sign in.")
+            self.account_form.pack(fill="x", before=self.provider_actions)
+            label = "Sign in with Antigravity" if provider == "Gemini" else "Sign in with ChatGPT"
+            self.login_button.configure(text=label, command=lambda: self.fetch_models(connect=True))
+            self.login_button.pack(side="left")
+            self.load_button.pack(side="left", padx=(8, 0))
+            checks = provider == "Gemini"
+            self.set_status("Checking your existing sign-in…" if checks else
+                            "Sign in, or load models if you already have.")
+            if checks:
                 self.fetch_models()
         self.update_save_button()
 
@@ -221,9 +436,11 @@ class ProviderSettings:
 
     def set_loading(self, loading):
         self.loading = loading
-        for control in (self.provider_box, self.mode_box, self.key_entry, self.url_entry,
+        for control in (self.key_entry, self.url_entry, self.reveal_button,
                         self.load_button, self.login_button, self.model_box):
             control.state(["disabled"] if loading else ["!disabled"])
+        self.paint_sidebar()
+        self.paint_modes()
         self.remove_button.state(["!disabled"] if not loading and self.saved_connection() else ["disabled"])
         self.update_save_button()
 
@@ -235,11 +452,11 @@ class ProviderSettings:
         try:
             key, url = self.connection_input()
         except RuntimeError as problem:
-            self.status.set(str(problem))
+            self.set_status(str(problem), "error")
             return
         self.verified = None
         self.set_loading(True)
-        self.status.set("Checking your existing sign-in. Complete the browser prompt if it opens."
+        self.set_status("Checking your existing sign-in. Complete the browser prompt if it opens."
                         if connect else f"Loading models from {provider}…")
 
         def fetch():
@@ -262,12 +479,21 @@ class ProviderSettings:
         if self.provider.get() != "Custom API":
             self.model.set(saved_model if saved_model in models else models[0] if self.mode.get() == ACCOUNT and models else "")
         self.set_loading(False)
-        if message:
-            self.status.set(message)
+        google, self.google_pending = self.google_pending, False
+        if google and models and not message:
+            # Newest numbered Flash: free, quick, and reads screenshots.
+            flash = [name for name in models if re.fullmatch(r"gemini-[\d.]+-flash", name)]
+            self.model.set(self.model.get() or (flash or models)[0])
+            self.save()
+            return
+        if message and "was not found" in message and self.provider.get() == "Gemini":
+            self.set_status("Antigravity isn't installed. Use the Google sign-in tab instead; it needs no app.")
+        elif message:
+            self.set_status(message, "error")
         elif models:
-            self.status.set("Connected. Choose a model, then save.")
+            self.set_status(f"Connected · {len(models)} models. Choose one, then save.", "success")
         else:
-            self.status.set("The provider returned no matching chat models.")
+            self.set_status("The provider returned no matching chat models.", "error")
 
     def save(self):
         provider = self.provider.get()
@@ -282,7 +508,7 @@ class ProviderSettings:
             else:
                 return
         except RuntimeError as problem:
-            self.status.set(str(problem))
+            self.set_status(str(problem), "error")
             return
         connection = {"model": model}
         if self.mode.get() == API_KEY:
@@ -291,8 +517,8 @@ class ProviderSettings:
             except ValueError:
                 budget = 0
             if not MIN_CONTEXT_BUDGET <= budget <= MAX_CONTEXT_BUDGET:
-                self.status.set(f"Enter {MIN_CONTEXT_BUDGET:,}–{MAX_CONTEXT_BUDGET:,} tokens. "
-                                f"{RESPONSE_RESERVE:,} are reserved for the reply.")
+                self.set_status(f"Enter {MIN_CONTEXT_BUDGET:,}–{MAX_CONTEXT_BUDGET:,} tokens. "
+                                f"{RESPONSE_RESERVE:,} are reserved for the reply.", "error")
                 return
             connection["context_budgets"] = {**self.saved_connection().get("context_budgets", {}), model: budget}
         if key:
@@ -312,6 +538,8 @@ class ProviderSettings:
         if active not in connections:
             active = next(iter(PROVIDER_CHOICES[provider]))
         if self.persist(connections, active, activate=False):
+            self.paint_sidebar()
+            self.update_summary()
             self.change_mode()
 
     def persist(self, connections, active, *, activate):
@@ -319,13 +547,50 @@ class ProviderSettings:
         preferences = {"mode": active, "connections": connections}
         try:
             save_preferences(provider, preferences)
-        except (error, TypeError) as problem:
-            reason = f" (Windows error {problem.winerror})" if isinstance(problem, error) else ""
-            self.status.set(f"Could not save to Windows Credential Manager{reason}.")
+        except (PlatformError, TypeError) as problem:
+            reason = describe_error(problem) if isinstance(problem, PlatformError) else ""
+            self.set_status(f"Could not save to {STORE_NAME}{reason}.", "error")
             return False
         self.on_saved(provider, preferences, activate, self.model_box["values"] if activate else ())
         return True
 
     def close(self):
         self.cancel.set()
+        self.stop_key_watch()
         self.window.destroy()
+
+    # Google sign-in for Gemini: AI Studio issues the key, the clipboard brings it back.
+
+    def sign_in_google(self):
+        if self.loading:
+            return
+        self.stop_key_watch()
+        self.open_key_page()
+        self.set_status("In the browser: sign in with Google, click Create API key, then Copy. "
+                        "SurMuy fills it in by itself.")
+        self.watch_deadline = time.monotonic() + 600
+        self.watch_clipboard()
+
+    def watch_clipboard(self):
+        self.key_watch = None
+        if not self.window.winfo_exists() or self.provider.get() != "Gemini" or self.mode.get() != API_KEY:
+            return
+        try:
+            text = self.window.clipboard_get().strip()
+        except tk.TclError:
+            text = ""
+        if GEMINI_KEY.fullmatch(text) and not self.loading:
+            self.key.set(text)
+            self.google_pending = True
+            self.set_status("Got your key. Connecting…")
+            self.fetch_models()
+            return
+        if time.monotonic() < self.watch_deadline:
+            self.key_watch = self.window.after(700, self.watch_clipboard)
+        else:
+            self.set_status("Stopped waiting for a key. Click Sign in with Google to try again.", "error")
+
+    def stop_key_watch(self):
+        if self.key_watch is not None:
+            self.window.after_cancel(self.key_watch)
+            self.key_watch = None

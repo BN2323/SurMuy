@@ -12,6 +12,7 @@ from pygments.lexers.sql import SqlLexer
 from pygments.lexers.html import HtmlLexer
 from pygments.lexers.css import CssLexer
 from pygments.token import Comment, Keyword, Name, Number, String
+from desktop import MONO_FONT, semibold
 
 
 LEXERS = {
@@ -60,7 +61,7 @@ def code_panel(parent, code, language, *, width, outline, foreground):
     heading = tk.Frame(panel, background=HEADING)
     heading.grid(row=0, column=0, sticky="ew", padx=1, pady=(1, 0))
     tk.Label(heading, text=language or "Code", background=HEADING, foreground="#c9d4df",
-             font=("Segoe UI Semibold", 9), padx=9).pack(side="left")
+             font=semibold(9), padx=9).pack(side="left")
     normal, copied = copy_images(heading)
     copy = tk.Button(heading, image=normal, text="Copy code", compound="none", cursor="hand2",
                      background=HEADING, activebackground=HEADING, relief="flat", overrelief="flat",
@@ -79,7 +80,7 @@ def code_panel(parent, code, language, *, width, outline, foreground):
     body = tk.Frame(panel, background="#141a22")
     body.grid(row=1, column=0, sticky="nsew", padx=1, pady=(0, 1))
     lexer = LEXERS.get(language.casefold())
-    code_font = font.Font(root=parent, family="Consolas", size=10)
+    code_font = font.Font(root=parent, family=MONO_FONT, size=10)
     editor = tk.Text(body, wrap="none" if lexer else "word", width=1, height=1,
                      font=code_font, background="#141a22", foreground=foreground,
                      selectbackground="#364e69", padx=9, pady=7, borderwidth=0, highlightthickness=0)

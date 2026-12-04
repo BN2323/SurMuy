@@ -1,0 +1,14 @@
+{
+  "uuid": "surmuy-pointer@surmuy.app",
+  "name": "SurMuy Pointer",
+  "description": "Lets SurMuy read the mouse pointer position for its mouse-gesture capture, and take its screenshots without the screen flash and shutter sound. Only SurMuy can use it.",
+  "shell-version": [
+    "45",
+    "46",
+    "47",
+    "48",
+    "49",
+    "50",
+    "51"
+  ]
+}
