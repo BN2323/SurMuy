@@ -81,6 +81,3 @@ def reply_spans(message):
         start = match.end()
     yield from inline_spans(message[start:])
 
-
-def plain_reply(message):
-    return "".join(text for text, _ in reply_spans(message))

@@ -18,6 +18,10 @@ auto-captures whenever the text changes.
 
 When the watched text changes it is written to screen_text.txt and appended to
 qcm_log.txt, and a popup appears. Then just tell the agent "go" to get the answer.
+
+On Linux, global key hooks need root, so the app forwards the same actions
+(watch, manual, reread, show, stop) from desktop shortcuts instead; see
+surmuy_ctl.py.
 """
 
 import asyncio
@@ -26,9 +30,8 @@ import sys
 import threading
 import time
 
-import keyboard
-
 import read_screen as rs
+from desktop import IS_WINDOWS, UI_FONT
 
 SELECT_KEY = "ctrl+alt+q"
 MANUAL_KEY = "ctrl+alt+w"
@@ -185,6 +188,9 @@ def _show_box():
         # Transparent fill, visible red border: use a slightly larger window and
         # a color-key transparency so only the outline shows.
         pad = 4
+        if not IS_WINDOWS:
+            _outline_box(root, x, y, w, h, pad)
+            return
         root.geometry(f"{w + pad * 2}x{h + pad * 2}+{x - pad}+{y - pad}")
         trans = "magenta"
         root.configure(bg=trans)
@@ -195,11 +201,26 @@ def _show_box():
                             outline="red", width=3)
         cv.create_text(w // 2 + pad, pad + 12,
                        text="OCR box", fill="red",
-                       font=("Segoe UI", 11, "bold"))
+                       font=(UI_FONT, 11, "bold"))
         root.after(1500, root.destroy)
         root.mainloop()
     except Exception as e:
         print(f"[daemon] show-box error: {e}", file=sys.stderr, flush=True)
+
+
+def _outline_box(root, x, y, w, h, pad):
+    """Draw the box as four thin edges; X11 has no color-key transparency."""
+    import tkinter as tk
+    root.withdraw()
+    edges = ((x - pad, y - pad, w + pad * 2, 3), (x - pad, y + h + pad - 3, w + pad * 2, 3),
+             (x - pad, y - pad, 3, h + pad * 2), (x + w + pad - 3, y - pad, 3, h + pad * 2))
+    for left, top, width, height in edges:
+        edge = tk.Toplevel(root, background="red")
+        edge.overrideredirect(True)
+        edge.attributes("-topmost", True)
+        edge.geometry(f"{width}x{height}+{left}+{top}")
+    root.after(1500, root.destroy)
+    root.mainloop()
 
 
 def _reread_now():
@@ -225,11 +246,36 @@ def _fire(fn):
     threading.Thread(target=fn, daemon=True).start()
 
 
-def main(quit_event=None):
+COMMANDS = {
+    "watch": _start_watch,
+    "manual": _select_manual,
+    "reread": _reread_now,
+    "show": _show_box,
+    "stop": _stop_watch,
+}
+
+
+def dispatch(command):
+    """Run one named action (used where global hotkeys are unavailable)."""
+    action = COMMANDS.get(command)
+    if action is None:
+        print(f"[daemon] unknown command: {command}", file=sys.stderr, flush=True)
+        return
+    _fire(action)
+
+
+def main(quit_event=None, hotkeys=IS_WINDOWS):
     asyncio.set_event_loop(_loop)
     _prewarm()
     if quit_event is None:
         quit_event = threading.Event()
+    if not hotkeys:
+        print("[daemon] Ready. Waiting for commands: " + ", ".join(COMMANDS), flush=True)
+        quit_event.wait()
+        _stop_watch(silent=True)
+        print("[daemon] stopped.", flush=True)
+        return
+    import keyboard
     keyboard.add_hotkey(SELECT_KEY, lambda: _fire(_start_watch))
     keyboard.add_hotkey(MANUAL_KEY, lambda: _fire(_select_manual))
     keyboard.add_hotkey(REREAD_KEY, lambda: _fire(_reread_now))
@@ -251,5 +297,21 @@ def main(quit_event=None):
     print("[daemon] stopped.", flush=True)
 
 
+def follow_commands(stream, quit_event):
+    """Dispatch one command per line from stream; "quit" or end of input stops the daemon."""
+    for line in stream:
+        command = line.strip()
+        if command == "quit":
+            break
+        if command:
+            dispatch(command)
+    quit_event.set()
+
+
 if __name__ == "__main__":
-    main()
+    if IS_WINDOWS:
+        main()
+    else:
+        stop = threading.Event()
+        threading.Thread(target=follow_commands, args=(sys.stdin, stop), daemon=True).start()
+        main(stop)
