@@ -4,13 +4,14 @@ import re
 import tkinter as tk
 from tkinter import font, ttk
 
-import keyboard
-import win32api
-import win32con
-import win32gui
-from pywintypes import error
 from code_blocks import insert_highlighted_code
+from desktop import IS_WINDOWS, MONO_FONT, SYMBOL_FONT, UI_FONT, cursor_position, work_area
 from reply_format import FencedCode, reply_spans
+
+if IS_WINDOWS:
+    import keyboard
+    import win32con
+    import win32gui
 
 
 class CornerReply:
@@ -25,12 +26,10 @@ class CornerReply:
     def show(self, answer, point=None, *, copyable=True, show_copy=True, allow_paste=False):
         self.dismiss()
         if point is None:
-            try:
-                point = win32gui.GetCursorPos()
-            except error:
+            point = cursor_position(self.root)
+            if point is None and IS_WINDOWS:
                 point = (0, 0)
-        monitor = win32api.MonitorFromPoint(point, win32con.MONITOR_DEFAULTTONEAREST)
-        left, top, right, bottom = win32api.GetMonitorInfo(monitor)["Work"]
+        left, top, right, bottom = work_area(point)
         gap = 20
         width = max(100, min(360, right - left - 2 * gap - 24))
 
@@ -54,16 +53,16 @@ class CornerReply:
         content = tk.Frame(window, background=self.background)
         content.pack(fill="both", expand=True)
         if persistent or any(style for _, style in spans):
-            column_width = font.Font(root=window, font=("Segoe UI", 11)).measure("0")
+            column_width = font.Font(root=window, font=(UI_FONT, 11)).measure("0")
             columns = max(8, (width - 38) // max(1, column_width))
             height = len(lines) if code_only else sum(max(1, (len(line) + columns - 1) // columns) for line in lines)
             body = tk.Text(content, wrap="none" if code_only else "word", width=columns,
                            height=min(12, max(1, height)),
                            background=self.background, foreground=self.foreground,
-                           font=("Segoe UI", 11),
+                           font=(UI_FONT, 11),
                            padx=12, pady=9, borderwidth=0, highlightthickness=0)
-            body.tag_configure("emphasis", font=("Segoe UI", 11, "bold"))
-            body.tag_configure("code", font=("Consolas", 10), background="#252e39",
+            body.tag_configure("emphasis", font=(UI_FONT, 11, "bold"))
+            body.tag_configure("code", font=(MONO_FONT, 10), background="#252e39",
                                foreground="#d0e5fa")
             body.tag_configure("code_block", wrap="none")
             for value, style in spans:
@@ -98,7 +97,7 @@ class CornerReply:
         else:
             label = tk.Label(content, text=text, justify="left", anchor="w", wraplength=width,
                              background=self.background, foreground=self.foreground,
-                             font=("Segoe UI", 11), padx=14, pady=9)
+                             font=(UI_FONT, 11), padx=14, pady=9)
             label.pack(side="left", fill="both", expand=True)
             label.bind("<Button-1>", lambda event: self.dismiss())
 
@@ -106,8 +105,12 @@ class CornerReply:
             window.update_idletasks()
             x = max(left, right - gap - window.winfo_reqwidth())
             y = max(top, bottom - gap - window.winfo_reqheight())
-            win32gui.SetWindowPos(hwnd, win32con.HWND_TOPMOST, x, y, 0, 0,
-                                  win32con.SWP_NOSIZE | win32con.SWP_NOACTIVATE)
+            if IS_WINDOWS:
+                win32gui.SetWindowPos(hwnd, win32con.HWND_TOPMOST, x, y, 0, 0,
+                                      win32con.SWP_NOSIZE | win32con.SWP_NOACTIVATE)
+            else:
+                window.geometry(f"+{x}+{y}")
+                window.attributes("-topmost", True)
 
         if copyable:
             def paste_reply():
@@ -118,7 +121,7 @@ class CornerReply:
             def copy_reply():
                 self.root.clipboard_clear()
                 self.root.clipboard_append(text)
-                if allow_paste:
+                if allow_paste and IS_WINDOWS:
                     copy.configure(text="Paste", command=paste_reply)
                 else:
                     copy.configure(text="Copied")
@@ -133,15 +136,18 @@ class CornerReply:
                                    background=self.background, foreground=self.foreground,
                                    activebackground=self.background, activeforeground=self.foreground,
                                    relief="flat", borderwidth=0, highlightthickness=0,
-                                   cursor="hand2", font=("Segoe UI Symbol", 12), padx=8)
+                                   cursor="hand2", font=(SYMBOL_FONT, 12), padx=8)
                 button.pack(side="right", padx=(0, 4), pady=(0, 3))
                 if command == copy_reply:
                     copy = button
         window.update_idletasks()
-        hwnd = int(window.frame(), 0)
-        style = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
-        win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE,
-                               style | win32con.WS_EX_TOOLWINDOW | win32con.WS_EX_NOACTIVATE)
+        if IS_WINDOWS:
+            hwnd = int(window.frame(), 0)
+            style = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+            win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE,
+                                   style | win32con.WS_EX_TOOLWINDOW | win32con.WS_EX_NOACTIVATE)
+        else:
+            position()  # Place it before it maps so it does not flash at the top-left corner.
         window.deiconify()
         position()
         if not persistent:

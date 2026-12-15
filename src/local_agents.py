@@ -12,6 +12,8 @@ import tempfile
 import threading
 import time
 
+from desktop import IS_WINDOWS, hidden_process
+
 
 CLIENT = {"name": "screen_reader", "title": "SurMuy", "version": "1.0"}
 AUTOMATIC_MODEL = "Automatic"
@@ -24,13 +26,41 @@ def codex_environment():
     return env
 
 
+INSTALL_HINTS = {
+    "codex": "Install it with:  npm install -g @openai/codex   then run:  codex login",
+    "agy": "Install Google Antigravity (antigravity.google), which provides the agy command.",
+}
+
+
+def node_bin_dirs():
+    """Global npm folders of Node version managers, which are on PATH only inside a terminal."""
+    home = Path.home()
+    data = Path(os.environ.get("XDG_DATA_HOME", home / ".local/share"))
+    patterns = [(data / "fnm", "aliases/default/bin"), (data / "fnm", "node-versions/*/installation/bin"),
+                (home / ".fnm", "node-versions/*/installation/bin"), (home / ".nvm", "versions/node/*/bin")]
+    folders = [path for root, pattern in patterns for path in sorted(root.glob(pattern), reverse=True)]
+    return [*folders, home / ".volta/bin", home / ".npm-global/bin", home / ".bun/bin"]
+
+
 def codex_executable():
+    if not IS_WINDOWS:
+        return find_executable("codex", (
+            Path.home() / ".local/bin/codex",
+            *(folder / "codex" for folder in node_bin_dirs()),
+            Path("/usr/local/bin/codex"),
+        ))
     return find_executable("codex.exe", (
         Path(os.environ.get("LOCALAPPDATA", "")) / "Programs/OpenAI/Codex/bin/codex.exe",
     ))
 
 
 def gemini_executable():
+    if not IS_WINDOWS:
+        return find_executable("agy", (
+            Path.home() / ".local/bin/agy",
+            Path.home() / ".gemini/bin/agy",
+            Path("/usr/local/bin/agy"),
+        ))
     return find_executable("agy.exe", (
         Path(os.environ.get("LOCALAPPDATA", "")) / "agy/bin/agy.exe",
         Path(os.environ.get("USERPROFILE", "")) / ".gemini/bin/agy.exe",
@@ -40,7 +70,8 @@ def gemini_executable():
 def find_executable(name, locations):
     executable = shutil.which(name) or next((str(path) for path in locations if path.is_file()), None)
     if not executable:
-        raise RuntimeError(f"The local CLI ({name}) was not found.")
+        hint = INSTALL_HINTS.get(name.removesuffix(".exe"), "")
+        raise RuntimeError(f"The local CLI ({name}) was not found. {hint}".strip())
     return executable
 
 
@@ -125,7 +156,7 @@ def agent_process(command, folder, env=None):
     with subprocess.Popen(command, cwd=folder, env=env, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                           text=True, encoding="utf-8", errors="replace",
-                          creationflags=subprocess.CREATE_NO_WINDOW) as process:
+                          **hidden_process()) as process:
         try:
             yield AgentRPC(process)
         finally:
@@ -170,7 +201,7 @@ def connect_codex(cancel=None):
     command = [codex_executable(), "login"]
     env = codex_environment()
     options = {"env": env, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
-               "creationflags": subprocess.CREATE_NO_WINDOW}
+               **hidden_process()}
     if subprocess.run([*command, "status"], timeout=10, **options).returncode == 0:
         return
     deadline = time.monotonic() + 180
