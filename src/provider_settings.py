@@ -43,7 +43,7 @@ def load_preferences(provider):
 
 
 def supported_preferences(provider, saved):
-    """Drop connections this version no longer offers, such as the earlier Claude account sign-in."""
+    """Drop connections this version no longer offers."""
     modes = PROVIDER_CHOICES[provider]
     connections = {mode: connection for mode, connection in saved.get("connections", {}).items() if mode in modes}
     if not connections:
@@ -64,6 +64,12 @@ KEY_PAGES = {
     "DeepSeek": "https://platform.deepseek.com/api_keys",
 }
 MODE_TITLES = {ACCOUNT: "Account sign-in", API_KEY: "API key"}
+# (account, CLI, sign-in button) for each provider's Account sign-in mode.
+ACCOUNT_SIGN_IN = {
+    "OpenAI": ("OpenAI account", "Codex", "Sign in with ChatGPT"),
+    "Gemini": ("Gemini account", "Antigravity", "Sign in with Antigravity"),
+    "Claude": ("Claude account", "Claude Code", "Sign in with Claude"),
+}
 # Gemini's API-key tab is where Google sign-in lives, so it leads and is named for it.
 GEMINI_TITLES = {API_KEY: "Google sign-in", ACCOUNT: "Antigravity app"}
 # Google AI Studio keys; the Google sign-in flow picks one up from the clipboard.
@@ -392,15 +398,14 @@ class ProviderSettings:
                                  "Paste your API key, then load models."))
         else:
             self.budget_form.pack_forget()
-            account, tool = ("Gemini account", "Antigravity") if provider == "Gemini" else ("OpenAI account", "Codex")
+            account, tool, label = ACCOUNT_SIGN_IN[provider]
             self.account_hint.configure(text=f"Uses your {account} through the {tool} CLI on this computer. "
                                              "Your browser opens if you need to sign in.")
             self.account_form.pack(fill="x", before=self.provider_actions)
-            label = "Sign in with Antigravity" if provider == "Gemini" else "Sign in with ChatGPT"
             self.login_button.configure(text=label, command=lambda: self.fetch_models(connect=True))
             self.login_button.pack(side="left")
             self.load_button.pack(side="left", padx=(8, 0))
-            checks = provider == "Gemini"
+            checks = provider in ("Gemini", "Claude")
             self.set_status("Checking your existing sign-in…" if checks else
                             "Sign in, or load models if you already have.")
             if checks:

@@ -39,7 +39,7 @@ from code_blocks import code_panel
 from agent_picker import AgentPicker
 from inline_menu import InlineMenu
 from corner_reply import CornerReply
-from local_agents import CodexChat, GeminiChat
+from local_agents import ClaudeCodeChat, CodexChat, GeminiChat
 from provider_settings import ProviderSettings, load_preferences, save_preferences
 from read_screen import capture
 from reply_format import FencedCode, reply_spans
@@ -376,6 +376,7 @@ class ScreenChat:
         self.conversation_id = 0
         self.gemini_chat = GeminiChat()
         self.codex_chat = CodexChat()
+        self.claude_code_chat = ClaudeCodeChat()
         self.region = None
         self.busy = False
         self.reply_timer = None
@@ -1545,6 +1546,8 @@ class ScreenChat:
                     options.update(client=self.gemini_chat, conversation_id=conversation_id)
                 elif backend == "Codex":
                     options.update(client=self.codex_chat, conversation_id=conversation_id)
+                elif backend == "Claude Code":
+                    options.update(client=self.claude_code_chat, conversation_id=conversation_id)
                 answer = PROVIDERS[backend](image, history, question if api_style else prompt, **options)
                 if not answer:
                     raise RuntimeError("The agent returned no text.")
@@ -1783,7 +1786,10 @@ def run_chat(show_requested, commands=None, start_command=None):
             try:
                 chat.gemini_chat.close()
             finally:
-                chat.codex_chat.close()
+                try:
+                    chat.codex_chat.close()
+                finally:
+                    chat.claude_code_chat.close()
         finally:
             if quit_hook is not None:
                 keyboard.remove_hotkey(quit_hook)

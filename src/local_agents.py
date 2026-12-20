@@ -29,6 +29,7 @@ def codex_environment():
 INSTALL_HINTS = {
     "codex": "Install it with:  npm install -g @openai/codex   then run:  codex login",
     "agy": "Install Google Antigravity (antigravity.google), which provides the agy command.",
+    "claude": "Install Claude Code (claude.com/claude-code), then run:  claude auth login",
 }
 
 
@@ -64,6 +65,19 @@ def gemini_executable():
     return find_executable("agy.exe", (
         Path(os.environ.get("LOCALAPPDATA", "")) / "agy/bin/agy.exe",
         Path(os.environ.get("USERPROFILE", "")) / ".gemini/bin/agy.exe",
+    ))
+
+
+def claude_executable():
+    if not IS_WINDOWS:
+        return find_executable("claude", (
+            Path.home() / ".local/bin/claude",
+            Path.home() / ".claude/local/claude",
+            *(folder / "claude" for folder in node_bin_dirs()),
+            Path("/usr/local/bin/claude"),
+        ))
+    return find_executable("claude.exe", (
+        Path(os.environ.get("USERPROFILE", "")) / ".local/bin/claude.exe",
     ))
 
 
@@ -435,3 +449,205 @@ def codex_prompt(agent, _capabilities, thread, text_prompt, image_data, cancel):
 
 def CodexChat():
     return LocalChat(codex_agent, open_codex_thread, codex_prompt)
+
+
+# Claude Code: one `claude -p` process per conversation, spoken to in stream-json. The
+# process keeps the conversation in memory, so follow-ups need no saved session on disk.
+
+CLAUDE_CODE_SYSTEM = (
+    "You answer questions in SurMuy, a desktop chat app that reads the user's screen. "
+    "You have no tools: answer from the conversation and any attached image."
+)
+
+
+def claude_code_command(model=None):
+    command = [claude_executable(), "-p", "--input-format", "stream-json", "--output-format", "stream-json",
+               "--verbose", "--safe-mode", "--tools", "", "--strict-mcp-config", "--disable-slash-commands",
+               "--no-session-persistence", "--system-prompt", CLAUDE_CODE_SYSTEM]
+    if model and model != AUTOMATIC_MODEL:
+        command += ["--model", model]
+    return command
+
+
+class ClaudeCodeProcess:
+    def __init__(self, model=None):
+        self.folder = tempfile.TemporaryDirectory(prefix="screen-reader-claude-")
+        self.errors = deque(maxlen=20)
+        self.request_id = 0
+        try:
+            self.process = subprocess.Popen(
+                claude_code_command(model), cwd=self.folder.name, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                errors="replace", **hidden_process())
+        except BaseException:
+            self.folder.cleanup()
+            raise
+        self.reader = AgentRPC(self.process)
+        threading.Thread(target=self.read_errors, daemon=True).start()
+
+    def read_errors(self):
+        for line in self.process.stderr:
+            if line.strip():
+                self.errors.append(line.strip())
+
+    def poll(self):
+        return self.process.poll()
+
+    def send(self, message):
+        self.process.stdin.write(json.dumps(message) + "\n")
+        self.process.stdin.flush()
+
+    def receive(self, deadline, step, cancel):
+        try:
+            return self.reader.receive(deadline, step, cancel)
+        except RuntimeError as problem:
+            if self.errors and "exited" in str(problem):
+                raise RuntimeError(f"Claude Code stopped: {self.errors[-1]}") from None
+            raise
+
+    def control(self, subtype, cancel=None, timeout=30):
+        self.request_id += 1
+        request_id = f"surmuy-{self.request_id}"
+        self.send({"type": "control_request", "request_id": request_id, "request": {"subtype": subtype}})
+        deadline = time.monotonic() + timeout
+        while True:
+            message = self.receive(deadline, subtype, cancel)
+            response = message.get("response", {}) if message.get("type") == "control_response" else {}
+            if response.get("request_id") == request_id:
+                if response.get("subtype") != "success":
+                    raise RuntimeError(response.get("error") or f"Claude Code refused {subtype}.")
+                return response.get("response", {})
+            self.refuse(message)
+
+    def prompt(self, content, cancel=None, timeout=180):
+        self.send({"type": "user", "message": {"role": "user", "content": content},
+                   "parent_tool_use_id": None, "session_id": ""})
+        deadline = time.monotonic() + timeout
+        while True:
+            message = self.receive(deadline, "the reply", cancel)
+            if message.get("type") != "result":
+                self.refuse(message)
+                continue
+            answer = message.get("result")
+            if message.get("is_error") or message.get("subtype") != "success":
+                detail = answer if isinstance(answer, str) and answer.strip() else \
+                    "; ".join(map(str, message.get("errors") or ())) or "Claude Code could not answer."
+                raise RuntimeError(sign_in_hint(detail))
+            return (answer or "").strip()
+
+    def refuse(self, message):
+        # The CLI asks its host before using a tool. None are enabled, so refuse anything it asks.
+        if message.get("type") == "control_request" and message.get("request_id"):
+            self.send({"type": "control_response", "response": {
+                "subtype": "error", "request_id": message["request_id"], "error": "Not available in SurMuy."}})
+
+    def close(self):
+        try:
+            if self.process.stdin and not self.process.stdin.closed:
+                self.process.stdin.close()
+        except OSError:
+            pass
+        try:
+            self.process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+        self.folder.cleanup()
+
+
+def sign_in_hint(detail):
+    if any(word in detail.lower() for word in ("/login", "not logged in", "invalid api key", "authenticat")):
+        return f"{detail} Sign in again under AI settings › Claude › Account sign-in."
+    return detail
+
+
+def claude_code_signed_in():
+    if os.environ.get("ANTHROPIC_API_KEY"):
+        return True
+    result = subprocess.run([claude_executable(), "auth", "status", "--json"], capture_output=True,
+                            encoding="utf-8", errors="replace", timeout=20, **hidden_process())
+    try:
+        return bool(json.loads(result.stdout).get("loggedIn"))
+    except (ValueError, AttributeError):
+        return result.returncode == 0
+
+
+def connect_claude_code(cancel=None):
+    if claude_code_signed_in():
+        return
+    deadline = time.monotonic() + 180
+    with subprocess.Popen([claude_executable(), "auth", "login"], stdin=subprocess.DEVNULL,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **hidden_process()) as process:
+        while process.poll() is None:
+            if (cancel is not None and cancel.is_set()) or time.monotonic() >= deadline:
+                process.terminate()
+                raise RuntimeError("Claude sign-in was cancelled or timed out.")
+            try:
+                process.wait(timeout=.25)
+            except subprocess.TimeoutExpired:
+                continue
+    if process.returncode or not claude_code_signed_in():
+        raise RuntimeError("Claude Code could not sign in. Run  claude auth login  in a terminal, then load models.")
+
+
+def list_claude_code_models(*, connect=False, cancel=None):
+    """The models the signed-in account can use, as Claude Code itself lists them."""
+    if connect:
+        connect_claude_code(cancel)
+    elif not claude_code_signed_in():
+        raise RuntimeError("Claude Code isn't signed in. Click Sign in with Claude.")
+    agent = ClaudeCodeProcess()
+    try:
+        models = agent.control("initialize", cancel).get("models") or []
+    finally:
+        agent.close()
+    # "default" is Claude Code's own pick, which the Automatic entry already stands for.
+    return list(dict.fromkeys(entry["value"] for entry in models
+                              if isinstance(entry, dict) and entry.get("value") and entry["value"] != "default"))
+
+
+class ClaudeCodeChat:
+    """Keep one Claude Code process for the current conversation and send follow-ups to it."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.cancel = threading.Event()
+        self.agent = None
+        self.session_key = None
+        self.next_turn = 0
+
+    def ask(self, *, conversation_id, turn, model, initial_prompt, follow_up, get_image):
+        with self.lock:
+            if self.cancel.is_set():
+                raise RuntimeError("The agent connection was closed.")
+            try:
+                session_key = (conversation_id, model or AUTOMATIC_MODEL)
+                new_session = (self.agent is None or self.agent.poll() is not None or
+                               self.session_key != session_key or self.next_turn != turn)
+                if new_session:
+                    self.reset_agent()
+                    self.agent = ClaudeCodeProcess(model)
+                    self.session_key = session_key
+                    content = [{"type": "text", "text": initial_prompt}]
+                    image_data = get_image()
+                    if image_data:
+                        content.append({"type": "image", "source": {
+                            "type": "base64", "media_type": "image/png", "data": image_data}})
+                else:
+                    content = follow_up
+                answer = self.agent.prompt(content, self.cancel)
+                self.next_turn = turn + 1
+                return answer
+            except Exception:
+                self.reset_agent()
+                raise
+
+    def reset_agent(self):
+        agent, self.agent, self.session_key = self.agent, None, None
+        if agent is not None:
+            agent.close()
+
+    def close(self):
+        self.cancel.set()
+        with self.lock:
+            self.reset_agent()
