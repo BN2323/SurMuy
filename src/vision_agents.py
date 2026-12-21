@@ -14,8 +14,9 @@ from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 from api_context import ApiContext, RequestContext, RESPONSE_RESERVE, bounded_budget, estimate_input, summarize
-from local_agents import (AUTOMATIC_MODEL, CodexUnavailable, ask_gemini_account, codex_environment, codex_executable, connect_codex,
-                          list_codex_models, list_gemini_account_models)
+from local_agents import (AUTOMATIC_MODEL, ClaudeCodeChat, CodexUnavailable, ask_gemini_account, codex_environment,
+                          codex_executable, connect_codex, list_claude_code_models, list_codex_models,
+                          list_gemini_account_models)
 from desktop import hidden_process
 
 
@@ -47,7 +48,8 @@ COMPATIBLE_APIS = {
 PROVIDER_CHOICES = {
     "OpenAI": {ACCOUNT: "Codex", API_KEY: "OpenAI API"},
     "Gemini": {ACCOUNT: "Gemini sign-in", API_KEY: "Gemini API"},
-    **{name: {API_KEY: name} for name in ("Claude", *COMPATIBLE_APIS, "Custom API")},
+    "Claude": {ACCOUNT: "Claude Code", API_KEY: "Claude"},
+    **{name: {API_KEY: name} for name in (*COMPATIBLE_APIS, "Custom API")},
 }
 # Backends that call a provider's HTTP API directly, whatever their sign-in.
 API_BACKENDS = {"Gemini API", "OpenAI API", "Claude", *COMPATIBLE_APIS, "Custom API"}
@@ -125,8 +127,9 @@ def api_request(provider, url, key, payload=None, timeout=20):
             if provider == "Claude" and "credit balance is too low" in message:
                 raise RuntimeError(
                     "Claude needs API credits on the Claude Console account behind this key, and it has none. "
-                    "For free answers here, switch the agent to Gemini (⚙ › Gemini › Sign in with "
-                    "Google). Or add credits at https://platform.claude.com/settings/billing."
+                    "With a Claude Pro or Max plan, use ⚙ › Claude › Account sign-in (Claude Code) instead. "
+                    "For free answers, switch the agent to Gemini (⚙ › Gemini › Sign in with Google). "
+                    "Or add credits at https://platform.claude.com/settings/billing."
                 ) from error
             message = message.replace(key, "[redacted]") if key and len(key) >= 8 else message
             raise RuntimeError(f"{provider} returned HTTP {error.code}{status}. {message}") from error
@@ -158,6 +161,8 @@ def list_models(provider, key="", *, base_url="", connect=False, cancel=None):
         if connect:
             connect_codex(cancel)
         return [AUTOMATIC_MODEL, *list_codex_models()]
+    if provider == "Claude Code":
+        return [AUTOMATIC_MODEL, *list_claude_code_models(connect=connect, cancel=cancel)]
     if provider == "Claude":
         models = []
         params = {"limit": 100}
@@ -400,7 +405,20 @@ def ask_gemini_signed_in(image, history, question, *, model=None, client=None, c
     return ask_gemini_account(initial_prompt, get_image(), model=model)
 
 
+def ask_claude_code(image, history, question, *, model=None, client=None, conversation_id=0, attachment=None):
+    initial_prompt = f"{INSTRUCTIONS}\n\n{conversation(history, question, attachment)}"
+    own_client = client is None
+    client = ClaudeCodeChat() if own_client else client
+    try:
+        return client.ask(conversation_id=conversation_id, turn=len(history), model=model,
+                          initial_prompt=initial_prompt, follow_up=question,
+                          get_image=lambda: encode_image(image) if image is not None else None)
+    finally:
+        if own_client:
+            client.close()
+
+
 PROVIDERS = {
-    "Codex": ask_codex, "Gemini sign-in": ask_gemini_signed_in,
+    "Codex": ask_codex, "Gemini sign-in": ask_gemini_signed_in, "Claude Code": ask_claude_code,
     **{name: partial(ask_api, name) for name in ("Gemini API", "OpenAI API", "Claude", *COMPATIBLE_APIS, "Custom API")},
 }

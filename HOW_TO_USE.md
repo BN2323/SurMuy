@@ -64,8 +64,8 @@ attachment to remove it.
 
 API-key requests include a new attachment on its first send. Later replies
 can retrieve it when you refer to it, for example with “that screenshot” or
-“image 1.” Unrelated requests skip the upload. Codex and Antigravity send
-the active attachment once per live conversation. Replacing or removing it
+“image 1.” Unrelated requests skip the upload. Codex, Antigravity and Claude Code
+send the active attachment once per live conversation. Replacing or removing it
 starts a fresh native conversation using the existing chat history.
 Check **Answer letters only** in the Capture menu for choices such as
 `B` or `A,C` without an explanation. These settings apply to captures, including
@@ -91,15 +91,20 @@ desktop sharing. The app hides the panel during its own captures.
   usually answers fastest then.
 - **OpenAI** offers **Account sign-in** through the local Codex CLI (**Sign in
   with ChatGPT**) and **API key**.
-- Account chat keeps Codex or Antigravity running and reuses its conversation for
-  follow-ups. A fresh capture or **New chat** starts a separate conversation in
-  the same process. The first request can still take longer while it starts.
+- **Claude** offers **Account sign-in** through the local Claude Code CLI
+  (**Sign in with Claude**), which uses a claude.ai Pro or Max plan, and
+  **API key**. The model list is the one Claude Code shows for your account.
+  Claude Code runs with its tools, MCP servers, hooks and CLAUDE.md turned off,
+  so it only answers.
+- Account chat keeps Codex, Antigravity or Claude Code running and reuses its
+  conversation for follow-ups. A fresh capture or **New chat** starts a separate
+  conversation (Claude Code starts a new process for it). The first request can still take longer while it starts.
   Older Codex installations may fall back to a one-shot command.
-- **Claude**, **Kimi**, and **DeepSeek** use their API keys. Choose the provider,
-  enter its key, click **Load models**, and save your selection. Claude keys need
-  API credits on the Claude Console account
-  (https://platform.claude.com/settings/billing); a claude.ai Pro/Max plan can't
-  be used here.
+- **Claude** (API key), **Kimi**, and **DeepSeek** use their API keys. Choose the
+  provider, enter its key, click **Load models**, and save your selection. Claude
+  keys need API credits on the Claude Console account
+  (https://platform.claude.com/settings/billing); for a claude.ai Pro/Max plan,
+  use Claude's Account sign-in instead.
 - **Custom API** accepts an OpenAI-compatible base URL and an optional key.
   Use HTTPS for remote servers or HTTP for local loopback servers. Load models
   or enter the model ID if the server does not publish a catalog.
@@ -175,7 +180,8 @@ To start or quit from a terminal:
 - Mouse-gesture capture needs the SurMuy Pointer extension on Wayland
   (`--gesture`). Desktop hold-to-paste and "Paste after Copy" in corner replies
   aren't available: Wayland doesn't let apps type into other windows.
-- Codex and Antigravity sign-in need `codex` / `agy` on your `PATH`.
+- Codex, Antigravity and Claude Code sign-in need `codex` / `agy` / `claude` on
+  your `PATH`.
 
 ## For me (the user) — watch mode
 
