@@ -1,0 +1,18 @@
+pillow
+mss
+psutil
+pygments
+pdfminer.six
+
+# Windows only
+pywin32; sys_platform == "win32"
+keyboard; sys_platform == "win32"
+winrt-runtime; sys_platform == "win32"
+winrt-Windows.Foundation; sys_platform == "win32"
+winrt-Windows.Globalization; sys_platform == "win32"
+winrt-Windows.Graphics.Imaging; sys_platform == "win32"
+winrt-Windows.Media.Ocr; sys_platform == "win32"
+winrt-Windows.Storage.Streams; sys_platform == "win32"
+
+# Linux also needs these from the system package manager (see linux/install.sh):
+# Tk, PyGObject and libsecret, and optionally Tesseract for OCR.

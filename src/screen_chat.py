@@ -1,5 +1,6 @@
-"""Hotkey-driven screenshot chat for Windows."""
+"""Hotkey-driven screenshot chat for Windows and Linux."""
 
+import argparse
 import ctypes
 from datetime import datetime
 import json
@@ -13,19 +14,22 @@ import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import filedialog, font, ttk
-from ctypes import wintypes
+from tkinter import filedialog, font, messagebox, ttk
 
-import keyboard
-import mss
 import psutil
-import win32con
-import win32api
-import win32event
-import win32gui
-import win32ui
 from PIL import Image, ImageDraw, ImageGrab, ImageTk
-from pywintypes import error as WindowsError
+
+from desktop import IS_WAYLAND, IS_WINDOWS, global_pointer, pointer_setup_hint, MONO_FONT, SYMBOL_FONT, UI_FONT, PlatformError as WindowsError
+from desktop import cursor_position, desktop_bounds, semibold
+
+if IS_WINDOWS:
+    from ctypes import wintypes
+
+    import keyboard
+    import win32con
+    import win32api
+    import win32event
+    import win32gui
 
 import theme
 from app_paths import APP_DIR
@@ -33,16 +37,17 @@ from api_context import ApiContext
 from attachments import read_attachment
 from chat_files import load_chat, save_chat, write_json
 from code_blocks import code_panel
+from agent_picker import AgentPicker
+from inline_menu import InlineMenu
 from corner_reply import CornerReply
 from local_agents import ClaudeChat, CodexChat, GeminiChat, OpenCodeChat
 from provider_settings import ProviderSettings, load_preferences, save_preferences
 from quota import is_quota_error
 from read_screen import capture
-from reader_tray import ReaderTray
 from screen_tone import is_light, sample_monitor
 from reply_format import FencedCode, reply_spans
-from vision_agents import ACCOUNT, API_KEY, AUTOMATIC_MODEL, PROVIDER_CHOICES, PROVIDERS, list_models
-from window_chrome import center_dialog, color_caption, use_native_caption
+from vision_agents import ACCOUNT, API_BACKENDS, API_KEY, AUTOMATIC_MODEL, PROVIDER_CHOICES, PROVIDERS, list_models
+from window_chrome import center_dialog, color_caption, modal_grab, set_icon, set_tool_window, use_native_caption
 
 
 CAPTURE_ANSWER_STYLE = (
@@ -74,6 +79,8 @@ APP_FILE = Path(sys.executable if getattr(sys, "frozen", False) else __file__).r
 ICON_FILE = Path(__file__).with_name("screen_reader.ico")
 ASSISTANT_LABEL = "Assistant"
 THEMES = {"dark": "Dark", "light": "Light", "auto": "Match screen"}
+if IS_WAYLAND:
+    del THEMES["auto"]  # Each look at the screen would go through the screenshot portal.
 MATCH_SCREEN_MS = 1500
 
 
@@ -100,11 +107,11 @@ def is_z_gesture(xs, ys):
 class MessageBubble(tk.Canvas):
     def __init__(self, transcript, spans):
         super().__init__(transcript, borderwidth=0, highlightthickness=0)
-        self.body_font = font.Font(root=self, font=("Segoe UI", 11))
+        self.body_font = font.Font(root=self, font=(UI_FONT, 11))
         self.body = tk.Text(self, font=self.body_font, wrap="word",
                             borderwidth=0, highlightthickness=0, padx=0, pady=0)
-        self.body.tag_configure("emphasis", font=("Segoe UI", 11, "bold"))
-        self.body.tag_configure("code", font=("Consolas", 10))
+        self.body.tag_configure("emphasis", font=(UI_FONT, 11, "bold"))
+        self.body.tag_configure("code", font=(MONO_FONT, 10))
         for text, style in spans:
             self.body.insert("end", text, (style,) if style else ())
         self.body.configure(state="disabled")
@@ -116,6 +123,9 @@ class MessageBubble(tk.Canvas):
         self.body.bind("<Configure>", self.fit_height)
         for widget in (self, self.body):
             widget.bind("<MouseWheel>", self.scroll_transcript)
+            # X11 reports wheel turns as buttons 4 and 5.
+            widget.bind("<Button-4>", lambda event: self.scroll_lines(-3))
+            widget.bind("<Button-5>", lambda event: self.scroll_lines(3))
         self.apply_theme()
         self.fit_width(transcript.winfo_width())
 
@@ -127,7 +137,10 @@ class MessageBubble(tk.Canvas):
                             selectbackground=colors.bubble_selection, selectforeground=colors.foreground)
 
     def scroll_transcript(self, event):
-        self.master.yview_scroll(-int(event.delta / 120) * 3, "units")
+        return self.scroll_lines(-int(event.delta / 120) * 3)
+
+    def scroll_lines(self, lines):
+        self.master.yview_scroll(lines, "units")
         return "break"
 
     def fit_width(self, available):
@@ -185,14 +198,22 @@ def style_buttons(root, style):
             ]}),
         ]})])
         style.configure(name, padding=(12, 7), foreground=foreground,
-                        font=("Segoe UI Semibold", 10), anchor="center")
-        style.map(name, foreground=[("disabled", colors.muted)])
-    style.configure("Icon.TButton", padding=(5, 2), font=("Segoe UI Symbol", 12))
-    style.configure("Small.Icon.TButton", padding=(2, 0), font=("Segoe UI Symbol", 9))
-    style.configure("Send.Accent.TButton", padding=(6, 2), font=("Segoe UI Symbol", 12))
-    style.configure("Compact.Quiet.TButton", padding=(6, 4), font=("Segoe UI Semibold", 9))
+                        font=semibold(10), anchor="center")
+        style.map(name, foreground=[("disabled", theme.colors.muted)])
+    style.configure("Icon.TButton", padding=(5, 2), font=(SYMBOL_FONT, 12))
+    style.configure("Small.Icon.TButton", padding=(2, 0), font=(SYMBOL_FONT, 9))
+    style.configure("Send.Accent.TButton", padding=(6, 2), font=(SYMBOL_FONT, 12))
+    style.configure("Compact.Quiet.TButton", padding=(6, 4), font=semibold(9))
     for name in ("Provider.TMenubutton", "Capture.TMenubutton"):
-        style.configure(name, padding=(6, 4), font=("Segoe UI Semibold", 9))
+        style.configure(name, padding=(6, 4), font=semibold(9))
+    style.configure("Capture.TMenubutton", padding=(7, 4), font=semibold(10))
+    style.configure("CaptureMain.Accent.TButton", padding=(12, 4))
+    style.configure("NewChat.Icon.TButton", font=(UI_FONT, 15))
+    style.layout("Link.TMenubutton", [("Menubutton.padding", {"sticky": "nsew", "children": [
+        ("Menubutton.label", {"sticky": "nsew"})]})])
+    style.configure("Link.TMenubutton", padding=(2, 3), foreground=theme.colors.muted, background=theme.colors.background,
+                    font=semibold(9))
+    style.map("Link.TMenubutton", foreground=[("active", theme.colors.foreground)])
     return images
 
 
@@ -222,33 +243,45 @@ def style_scrollbars(root, style):
     return images
 
 
+def menu_colors():
+    """Classic Tk menus ignore ttk styles, so they take their colors as options."""
+    colors = theme.colors
+    return {"background": colors.field, "foreground": colors.foreground,
+            "activeBackground": colors.selected, "activeForeground": colors.foreground,
+            "disabledForeground": colors.muted, "selectColor": colors.accent}
+
+
 def configure_styles(root):
     """Style ttk for the active palette and return any new images, which the caller must keep."""
     colors = theme.colors
     style = ttk.Style(root)
     if style.theme_use() != "clam":
         style.theme_use("clam")
-    style.configure(".", font=("Segoe UI", 10), background=colors.background,
-                    foreground=colors.foreground, focuscolor=colors.accent)
-    style.configure("Surface.TFrame", background=colors.surface)
-    style.configure("Muted.TLabel", foreground=colors.muted, font=("Segoe UI", 9))
-    style.configure("Status.TLabel", foreground=colors.mint, font=("Segoe UI Semibold", 9))
-    style.configure("TSeparator", background=colors.border)
-    style.configure("TEntry", fieldbackground=colors.field, foreground=colors.foreground,
-                    insertcolor=colors.foreground, bordercolor=colors.border, lightcolor=colors.field,
-                    darkcolor=colors.field, padding=(8, 7))
-    style.map("TEntry", bordercolor=[("focus", colors.accent)])
-    style.configure("TCombobox", foreground=colors.foreground, fieldbackground=colors.field, padding=(7, 6),
-                    background=colors.field, arrowcolor=colors.accent, bordercolor=colors.border,
-                    lightcolor=colors.field, darkcolor=colors.field)
-    style.map("TCombobox", foreground=[("readonly", "focus", colors.foreground)],
-              fieldbackground=[("readonly", colors.field)],
-              selectbackground=[("readonly", colors.field)], selectforeground=[("readonly", colors.foreground)],
-              bordercolor=[("focus", colors.accent)])
-    root.option_add("*TCombobox*Listbox.background", colors.field)
-    root.option_add("*TCombobox*Listbox.foreground", colors.foreground)
+    style.configure(".", font=(UI_FONT, 10), background=theme.colors.background,
+                    foreground=theme.colors.foreground, focuscolor=theme.colors.accent)
+    style.configure("Surface.TFrame", background=theme.colors.surface)
+    style.configure("Muted.TLabel", foreground=theme.colors.muted, font=(UI_FONT, 9))
+    style.configure("Status.TLabel", foreground=theme.colors.mint, font=semibold(9))
+    style.configure("TSeparator", background=theme.colors.border)
+    style.configure("TEntry", fieldbackground=theme.colors.field, foreground=theme.colors.foreground,
+                    insertcolor=theme.colors.foreground, bordercolor=theme.colors.border, lightcolor=theme.colors.field,
+                    darkcolor=theme.colors.field, padding=(8, 7))
+    style.map("TEntry", bordercolor=[("focus", theme.colors.accent)])
+    style.configure("TCombobox", foreground=theme.colors.foreground, fieldbackground=theme.colors.field, padding=(7, 6),
+                    background=theme.colors.field, arrowcolor=theme.colors.accent, bordercolor=theme.colors.border,
+                    lightcolor=theme.colors.field, darkcolor=theme.colors.field)
+    style.map("TCombobox", foreground=[("readonly", "focus", theme.colors.foreground)],
+              fieldbackground=[("readonly", theme.colors.field)],
+              selectbackground=[("readonly", theme.colors.field)], selectforeground=[("readonly", theme.colors.foreground)],
+              bordercolor=[("focus", theme.colors.accent)])
+    # Classic Tk menus (Capture, Sessions, submenus) ignore ttk styles; theme them here.
+    for option, value in {**menu_colors(), "relief": "flat", "borderWidth": 6, "activeBorderWidth": 0,
+                          "font": f"{{{UI_FONT}}} 10"}.items():
+        root.option_add(f"*Menu.{option}", value)
+    root.option_add("*TCombobox*Listbox.background", theme.colors.field)
+    root.option_add("*TCombobox*Listbox.foreground", theme.colors.foreground)
     root.option_add("*TCombobox*Listbox.selectBackground", colors.list_selection)
-    root.option_add("*TCombobox*Listbox.selectForeground", colors.foreground)
+    root.option_add("*TCombobox*Listbox.selectForeground", theme.colors.foreground)
     images = style_buttons(root, style) + style_scrollbars(root, style)
     field = f"{colors.name}.Composer.field"
     if field not in style.element_names():
@@ -276,45 +309,92 @@ def message_field(parent, value, placeholder):
     def update_hint(*_args):
         if value.get():
             hint.place_forget()
-        else:
-            hint.place(x=24, rely=0.5, anchor="w")
+            return
+        try:
+            x = entry.bbox(0)[0]  # where typed text starts, so the hint doesn't jump
+        except (tk.TclError, IndexError):
+            x = 0
+        hint.place(x=x if x > 0 else 18, rely=0.5, anchor="w")
 
     trace = value.trace_add("write", update_hint)
+    entry.bind("<Configure>", update_hint, add="+")
     entry.bind("<Destroy>", lambda event: value.trace_remove("write", trace), add="+")
     update_hint()
     return entry
 
 
+LIVE_TIPS = set()
+
+
+def hide_all_tips(_event=None):
+    """Close every tooltip in the app: on any click, and whenever the window hides."""
+    for tip in list(LIVE_TIPS):
+        LIVE_TIPS.discard(tip)
+        try:
+            tip.destroy()
+        except tk.TclError:
+            pass
+
+
 def add_tooltip(widget, message):
-    scheduled = None
-    tip = None
+    """A hover hint for widget. At most one exists, and it never outlives the hover."""
+    state = {"scheduled": None, "tip": None}
+
+    def hide(_event=None):
+        if state["scheduled"] is not None:
+            widget.after_cancel(state["scheduled"])
+            state["scheduled"] = None
+        if state["tip"] is not None:
+            LIVE_TIPS.discard(state["tip"])
+            try:
+                state["tip"].destroy()
+            except tk.TclError:
+                pass
+            state["tip"] = None
 
     def show():
-        nonlocal scheduled, tip
-        scheduled = None
+        state["scheduled"] = None
+        hide()
+        # Only while the pointer is really over a visible widget: a window that hides
+        # (for a capture, say) sends no Leave event, and the tip would be left behind.
+        try:
+            over = widget.winfo_containing(*widget.winfo_pointerxy())
+        except (tk.TclError, KeyError):
+            over = None
+        if not widget.winfo_viewable() or over is None or not str(over).startswith(str(widget)):
+            return
+        if menu_open():
+            return
+        hide_all_tips()
         tip = tk.Toplevel(widget)
+        LIVE_TIPS.add(tip)
         tip.overrideredirect(True)
         tip.transient(widget.winfo_toplevel())
         tip.geometry(f"+{widget.winfo_rootx() - 92}+{widget.winfo_rooty() + widget.winfo_height() + 3}")
         ttk.Label(tip, text=message, padding=(7, 4)).pack()
+        state["tip"] = tip
+        tip.after(4000, lambda: tip is state["tip"] and hide())  # never linger
+
+    def menu_open():
+        """True while this button's menu, or any menu holding the pointer, is showing."""
+        try:
+            if widget.grab_current() is not None:
+                return True
+            name = str(widget.cget("menu"))
+        except (tk.TclError, KeyError):
+            return False
+        return bool(name) and widget.nametowidget(name).winfo_ismapped()
 
     def schedule(_event):
-        nonlocal scheduled
-        scheduled = widget.after(450, show)
-
-    def hide(_event):
-        nonlocal scheduled, tip
-        if scheduled is not None:
-            widget.after_cancel(scheduled)
-            scheduled = None
-        if tip is not None:
-            tip.destroy()
-            tip = None
+        hide()  # a second Enter (menus and grabs send them) must not stack another tip
+        state["scheduled"] = widget.after(450, show)
 
     widget.bind("<Enter>", schedule, add="+")
-    widget.bind("<Leave>", hide, add="+")
-    widget.bind("<ButtonPress>", hide, add="+")
-    widget.bind("<Destroy>", hide, add="+")
+    for sequence in ("<Leave>", "<ButtonPress>", "<Destroy>", "<Unmap>"):
+        widget.bind(sequence, hide, add="+")
+    top = widget.winfo_toplevel()
+    top.bind("<Unmap>", hide, add="+")
+    top.bind("<FocusOut>", hide, add="+")
 
 
 class ScreenChat:
@@ -356,6 +436,7 @@ class ScreenChat:
                 continue
             if preferences:
                 self.profiles[provider] = preferences
+        self.empty_actions = []
         self.ai_instructions = tk.StringVar()
         self.question_text = tk.StringVar()
         self.capture_response = tk.StringVar(value="Answer or describe")
@@ -365,29 +446,36 @@ class ScreenChat:
         self.corner_copy = tk.BooleanVar(value=True)
         self.corner_paste = tk.BooleanVar(value=False)
         self.corner_reply = CornerReply(root)
-        self.status = tk.StringVar(value="Text chat")
+        self.status = tk.StringVar(value="")
         root.withdraw()
         root.title("SurMuy")
-        root.iconbitmap(str(ICON_FILE))
-        root.attributes("-toolwindow", True)
+        self.icon_image = set_icon(root, ICON_FILE)
+        set_tool_window(root)
         use_native_caption(root)
         root.geometry("520x472-24-56")
         root.minsize(450, 380)
         root.protocol("WM_DELETE_WINDOW", root.withdraw)
-        root.bind("<Escape>", lambda event: root.withdraw())
+        root.bind("<Escape>", self.escape)
         root.bind("<Control-n>", lambda event: self.new_chat())
         root.bind("<Control-s>", lambda event: self.chat_file_action(save=True))
         root.bind("<Control-o>", lambda event: self.chat_file_action(save=False))
 
         self.button_images = configure_styles(root)
+        root.bind_all("<ButtonPress>", hide_all_tips, add="+")
+        root.bind("<Unmap>", hide_all_tips, add="+")
+        root.bind("<FocusOut>", hide_all_tips, add="+")
         panel = ttk.Frame(root, padding=(12, 9, 12, 8))
         panel.pack(fill="both", expand=True)
         header = ttk.Frame(panel)
         header.pack(fill="x")
-        self.capture_label = tk.StringVar(value="Capture ▾")
-        capture_box = ttk.Menubutton(header, textvariable=self.capture_label, width=0,
-                                     style="Capture.TMenubutton")
-        capture_box.pack(side="left")
+        self.capture_label = tk.StringVar(value="Capture")
+        capture_main = ttk.Button(header, textvariable=self.capture_label, width=0,
+                                  style="CaptureMain.Accent.TButton",
+                                  command=lambda: self.start_capture("select"))
+        capture_main.pack(side="left")
+        add_tooltip(capture_main, "Capture a region  ·  Ctrl+Shift+1")
+        capture_box = ttk.Menubutton(header, text="▾", width=0, style="Capture.TMenubutton")
+        capture_box.pack(side="left", padx=(2, 0))
         capture_menu = tk.Menu(capture_box, tearoff=False)
         capture_box.configure(menu=capture_menu)
         for title, mode, key in (("Capture region", "select", "Ctrl+Shift+1"),
@@ -415,6 +503,12 @@ class ScreenChat:
         def toggle_mouse_capture():
             nonlocal gesture_poll, gesture_timer
             reset_gesture()
+            problem = pointer_setup_hint() if mouse_capture.get() else ""
+            if problem:
+                mouse_capture.set(False)
+                self.status.set("Mouse gestures need a GNOME extension; see the message.")
+                messagebox.showinfo("Mouse gestures", problem, parent=root)
+                return
             if mouse_capture.get():
                 gesture_meter.pack(fill="x", after=header, pady=(4, 0))
                 gesture_poll = root.after(16, poll_circle_capture)
@@ -431,12 +525,11 @@ class ScreenChat:
         def poll_circle_capture():
             nonlocal gesture_poll
             gesture_poll = root.after(16, poll_circle_capture)
-            try:
-                x, y = win32gui.GetCursorPos()
-            except WindowsError:
+            point = global_pointer(root)
+            if point is None:
                 gesture_points.clear()
                 return
-            capture_on_circle(x, y)
+            capture_on_circle(*point)
 
         def finish_circle_capture():
             nonlocal gesture_timer
@@ -446,7 +539,6 @@ class ScreenChat:
                 self.start_capture("desktop")
 
         def capture_on_circle(x, y):
-            nonlocal gesture_timer
             if not mouse_capture.get() or gesture_timer is not None or self.busy or self.capturing:
                 gesture_points.clear()
                 return
@@ -492,6 +584,7 @@ class ScreenChat:
             self.show_corner(message, (x, y), copyable=False)
             gesture_timer = root.after(650, finish_circle_capture)
 
+        # On GNOME Wayland the pointer comes from the SurMuy Pointer extension.
         capture_menu.add_checkbutton(label="Mouse gesture captures desktop", variable=mouse_capture,
                                      command=toggle_mouse_capture)
         shapes = tk.Menu(capture_menu, tearoff=False)
@@ -508,9 +601,12 @@ class ScreenChat:
         capture_menu.add_checkbutton(label="Show answers in corner", variable=self.show_corner_replies)
         capture_menu.add_checkbutton(label="Auto-close corner answers", variable=self.corner_auto_close)
         capture_menu.add_checkbutton(label="Show Copy in corner replies", variable=self.corner_copy)
-        capture_menu.add_checkbutton(label="Enable Paste after Copy", variable=self.corner_paste)
+        if IS_WINDOWS:
+            capture_menu.add_checkbutton(label="Enable Paste after Copy", variable=self.corner_paste)
         capture_menu.add_separator()
         capture_menu.add_command(label="Hide chat", accelerator="Ctrl+Shift+Space", command=self.toggle)
+        # The window's close button only hides SurMuy; this ends it.
+        capture_menu.add_command(label="Quit SurMuy", accelerator="Ctrl+Shift+Q", command=self.root.quit)
         self.letters_only.trace_add("write", self.update_capture_label)
         self.ai_instructions.trace_add("write", self.on_instructions_changed)
 
@@ -518,30 +614,16 @@ class ScreenChat:
                                      command=self.open_settings)
         settings_button.pack(side="right")
         add_tooltip(settings_button, "AI settings and models")
-        self.model_label = tk.StringVar()
-        self.model_value = tk.StringVar()
-        model_box = ttk.Menubutton(header, textvariable=self.model_label, width=0,
-                                   style="Provider.TMenubutton")
-        model_box.pack(side="right", padx=(5, 6))
-        self.model_menu = tk.Menu(model_box, tearoff=False, postcommand=self.refresh_model_menu)
-        model_box.configure(menu=self.model_menu)
-        add_tooltip(model_box, "Choose a model")
-        self.provider_label = tk.StringVar()
-        self.provider_box = ttk.Menubutton(header, textvariable=self.provider_label, width=0,
-                                          style="Provider.TMenubutton")
-        self.provider_menu = tk.Menu(self.provider_box, tearoff=False)
-        self.provider_box.configure(menu=self.provider_menu)
-        self.provider_box.pack(side="right")
-        for provider in PROVIDER_CHOICES:
-            self.provider_menu.add_radiobutton(label=provider, variable=self.provider, value=provider,
-                                               command=self.on_provider_selected)
-        self.provider_menu.add_separator()
-        self.provider_menu.add_checkbutton(label="Auto-switch when out of tokens", variable=self.auto_switch,
-                                           command=self.save_app_preferences)
+        self.new_chat_button = ttk.Button(header, text="+", width=2, style="NewChat.Icon.TButton",
+                                          command=self.new_chat)
+        self.new_chat_button.pack(side="right", padx=(0, 4))
+        add_tooltip(self.new_chat_button, "New chat  ·  Ctrl+N")
+        self.agent_picker = AgentPicker(header, self)
+        self.agent_picker.button.pack(side="left", fill="x", expand=True, padx=(8, 6))
         self.provider.trace_add("write", self.update_provider_labels)
         self.update_provider_labels()
         self.ocr_status = tk.StringVar(value="Starting OCR…")
-        ttk.Separator(panel).pack(fill="x", pady=(7, 7))
+        ttk.Frame(panel, height=10).pack(fill="x")
         self.instructions_row = ttk.Frame(panel)
         ttk.Label(self.instructions_row, text="AI instructions", style="Muted.TLabel").pack(side="left")
         hide_instructions = ttk.Button(self.instructions_row, text="×", width=2, style="Icon.TButton",
@@ -555,20 +637,23 @@ class ScreenChat:
         self.transcript = transcript
         self.messages = tk.Text(transcript, wrap="word", state="disabled",
                                 height=4, width=1,
-                                font=("Segoe UI", 11), padx=12, pady=10, borderwidth=0,
+                                font=(UI_FONT, 11), padx=12, pady=10, borderwidth=0,
                                 highlightthickness=0)
-        self.messages.tag_configure("you", font=("Segoe UI Semibold", 10),
+        self.messages.tag_configure("you", font=semibold(10),
                                     spacing1=7, spacing3=3)
-        self.messages.tag_configure("agent", font=("Segoe UI Semibold", 10),
+        self.messages.tag_configure("agent", font=semibold(10),
                                     spacing1=7, spacing3=5)
         self.messages.tag_configure("body", spacing2=3)
-        self.messages.tag_configure("emphasis", font=("Segoe UI", 11, "bold"))
-        self.messages.tag_configure("code", font=("Consolas", 10))
+        self.messages.tag_configure("emphasis", font=(UI_FONT, 11, "bold"))
+        self.messages.tag_configure("code", font=(MONO_FONT, 10))
         self.user_message_inset = 110
         self.messages.tag_configure("user_alignment", justify="right", rmargin=4,
                                     lmargin1=self.user_message_inset, lmargin2=self.user_message_inset)
         self.messages.tag_configure("user_bubble", justify="right", rmargin=4, spacing3=7)
         self.messages.tag_configure("agent_alignment", rmargin=34)
+        self.messages.tag_configure("empty_title", font=semibold(13), justify="center",
+                                    spacing1=18, spacing3=4)
+        self.messages.tag_configure("empty_body", font=(UI_FONT, 10), justify="center")
         self.show_empty_transcript()
         self.scrollbar = ttk.Scrollbar(transcript, command=self.messages.yview)
         self.messages.pack(side="left", fill="both", expand=True)
@@ -578,20 +663,20 @@ class ScreenChat:
         health.pack(side="bottom", fill="x")
         ttk.Label(health, textvariable=self.ocr_status, style="Muted.TLabel").pack(side="right")
         footer = ttk.Frame(panel)
-        footer.pack(side="bottom", fill="x", pady=(6, 10))
-        self.new_chat_button = ttk.Button(health, text="New chat", width=0, style="Compact.Quiet.TButton",
-                                          command=self.new_chat)
-        self.new_chat_button.pack(side="left", padx=(0, 6))
-        add_tooltip(self.new_chat_button, "New chat  ·  Ctrl+N")
-        chat_files = ttk.Menubutton(health, text="Sessions ▾", width=0, style="Provider.TMenubutton")
-        chat_files.pack(side="left", padx=(0, 6))
+        footer.pack(side="bottom", fill="x", pady=(10, 6))
+        chat_files = ttk.Menubutton(health, text="Sessions ▾", width=0, style="Link.TMenubutton")
+        chat_files.pack(side="left", padx=(0, 8))
         self.theme_menu = tk.Menu(chat_files, tearoff=False)
         for value, label in THEMES.items():
             self.theme_menu.add_radiobutton(label=label, value=value, variable=self.theme_choice,
                                             command=self.on_theme_selected)
         self.session_menu = tk.Menu(chat_files, tearoff=False, postcommand=self.update_session_menu)
         chat_files.configure(menu=self.session_menu)
-        ttk.Label(health, textvariable=self.status, style="Status.TLabel").pack(side="left", padx=(4, 0))
+        if IS_WAYLAND:
+            # Popup menus get covered by other apps on GNOME Wayland; draw them in the window.
+            self.inline_menus = [InlineMenu(capture_box, capture_menu),
+                                 InlineMenu(chat_files, self.session_menu)]
+        ttk.Label(health, textvariable=self.status, style="Muted.TLabel").pack(side="left")
         footer.columnconfigure(1, weight=1)
         self.attachment_row = ttk.Frame(footer)
         self.attachment_row.grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 3))
@@ -606,7 +691,7 @@ class ScreenChat:
                                    command=self.choose_attachment)
         attach_button.grid(row=1, column=0, sticky="nsew", padx=(0, 6))
         add_tooltip(attach_button, "Attach an image or document")
-        self.question = message_field(footer, self.question_text, "Type a message…")
+        self.question = message_field(footer, self.question_text, "Ask about your screen or type a message…")
         self.question.grid(row=1, column=1, sticky="nsew")
         self.question.bind("<Return>", lambda event: self.send_message())
         self.question.bind("<Control-v>", self.paste_attachment)
@@ -619,6 +704,8 @@ class ScreenChat:
                                       style="Send.Accent.TButton", command=self.send_message)
         self.send_button.grid(row=1, column=2, sticky="nsew", padx=(6, 0))
         add_tooltip(self.send_button, "Send message  ·  Enter")
+        self.question_text.trace_add("write", self.update_send_button)
+        self.update_send_button()
         self.apply_theme()
         transcript.pack(fill="both", expand=True)
 
@@ -629,18 +716,28 @@ class ScreenChat:
         self.messages.configure(background=colors.surface, foreground=colors.foreground,
                                 selectbackground=colors.selection, selectforeground=colors.foreground)
         for tag, color in (("you", colors.accent), ("agent", colors.mint),
-                           ("empty", colors.muted), ("pending", colors.muted)):
+                           ("empty_title", colors.foreground), ("empty_body", colors.muted),
+                           ("pending", colors.muted)):
             self.messages.tag_configure(tag, foreground=color)
         self.messages.tag_configure("code", background=colors.field)
         for name in self.messages.window_names():
             self.messages.nametowidget(name).apply_theme()
-        plane = Image.new("RGBA", (72, 72))
-        draw = ImageDraw.Draw(plane)
-        draw.polygon(((7, 28), (64, 7), (27, 36)), fill=colors.on_accent)
-        draw.polygon(((33, 41), (64, 7), (47, 64)), fill=colors.on_accent)
-        icon = ImageTk.PhotoImage(plane.resize((18, 18), Image.Resampling.LANCZOS), master=self.root)
-        self.send_button.configure(image=icon)
-        self.send_icon = icon
+        widgets = [self.root]
+        while widgets:
+            widget = widgets.pop()
+            widgets.extend(widget.winfo_children())
+            if isinstance(widget, tk.Menu):
+                widget.configure(**{option.lower(): value for option, value in menu_colors().items()})
+        self.agent_picker.apply_theme()
+        icons = []
+        for color in (colors.on_accent, colors.offline):
+            plane = Image.new("RGBA", (72, 72))
+            draw = ImageDraw.Draw(plane)
+            draw.polygon(((7, 28), (64, 7), (27, 36)), fill=color)
+            draw.polygon(((33, 41), (64, 7), (47, 64)), fill=color)
+            icons.append(ImageTk.PhotoImage(plane.resize((18, 18), Image.Resampling.LANCZOS), master=self.root))
+        self.send_button.configure(image=(icons[0], "disabled", icons[1]))
+        self.send_icons = icons
 
     def set_light(self, light):
         self.pending_tone = None
@@ -649,7 +746,8 @@ class ScreenChat:
         theme.use_light(light)
         self.button_images.extend(configure_styles(self.root))
         self.apply_theme()
-        color_caption(self.root)
+        if IS_WINDOWS:
+            color_caption(self.root)
 
     def on_theme_selected(self):
         self.save_app_preferences()
@@ -666,11 +764,8 @@ class ScreenChat:
         if point is None:
             point = ((box[0] + box[2]) // 2, (box[1] + box[3]) // 2)
         light = theme.colors is theme.LIGHT
-        try:
-            sample = sample_monitor(point, None if root.state() == "withdrawn" else box)
-        except (WindowsError, win32ui.error):  # The desktop is unavailable on the lock screen.
-            return light
-        return is_light(*sample, light)
+        sample = sample_monitor(point, None if root.state() == "withdrawn" else box)
+        return light if sample is None else is_light(*sample, light)
 
     def match_screen(self, point=None):
         if self.theme_choice.get() == "auto":
@@ -693,12 +788,29 @@ class ScreenChat:
 
     def show_corner(self, message, point, **options):
         if point is None:
-            try:
-                point = win32gui.GetCursorPos()
-            except WindowsError:
-                point = (0, 0)
+            point = cursor_position(self.root)
         self.match_screen(point)
         self.corner_reply.show(message, point, **options)
+
+    def escape(self, _event=None):
+        """Esc closes an open menu first; only otherwise does it hide the chat."""
+        if InlineMenu.close_open():
+            return "break"
+        if self.agent_picker.popup is not None:
+            self.agent_picker.close()
+            return "break"
+        menus, open_menus = [self.root], []
+        while menus:
+            widget = menus.pop()
+            menus.extend(widget.winfo_children())
+            if isinstance(widget, tk.Menu) and widget.winfo_ismapped():
+                open_menus.append(widget)
+        if open_menus:
+            for menu in open_menus:
+                self.root.tk.call("tk::MenuUnpost", str(menu))
+            return "break"
+        self.root.withdraw()
+        return "break"
 
     def settings_open(self):
         return self.settings is not None and self.settings.window.winfo_exists()
@@ -744,15 +856,7 @@ class ScreenChat:
             self.open_settings()
 
     def update_provider_labels(self, *_args):
-        provider = self.provider.get()
-        mode, connection = self.connection(provider)
-        model = connection.get("model", AUTOMATIC_MODEL if mode == ACCOUNT else "")
-        self.model_value.set(model)
-        label = "Auto" if model == AUTOMATIC_MODEL else model or "Model"
-        if len(label) > 11:
-            label = label[:10] + "…"
-        self.provider_label.set(f"{provider} ▾")
-        self.model_label.set(f"{label} ▾")
+        self.agent_picker.refresh()
 
     def update_profile(self, provider, profile, activate, models):
         self.profiles[provider] = profile
@@ -764,32 +868,6 @@ class ScreenChat:
         if activate:
             self.provider.set(provider)
         self.update_provider_labels()
-
-    def refresh_model_menu(self):
-        self.model_menu.delete(0, "end")
-        provider = self.provider.get()
-        mode, connection = self.connection(provider)
-        if not self.provider_ready(provider):
-            self.model_menu.add_command(label="Connect provider…", command=self.open_settings)
-            return
-        identifier = (provider, mode)
-        if identifier not in self.catalogs and identifier not in self.catalog_errors:
-            self.load_model_catalog()
-        models = self.catalogs.get(identifier)
-        current = connection.get("model", AUTOMATIC_MODEL if mode == ACCOUNT else "")
-        for model in dict.fromkeys([*([current] if current else []), *(models or ())]):
-            self.model_menu.add_radiobutton(
-                label=model, variable=self.model_value, value=model,
-                command=lambda model=model: self.select_model(model),
-            )
-        self.model_menu.add_separator()
-        if identifier in self.catalog_errors:
-            self.model_menu.add_command(label="Retry loading models", command=self.load_model_catalog)
-        elif models is None:
-            self.model_menu.add_command(label="Loading models…", state="disabled")
-        else:
-            self.model_menu.add_command(label="Refresh models", command=self.load_model_catalog)
-        self.model_menu.add_command(label="Connection settings…", command=self.open_settings)
 
     def load_model_catalog(self):
         provider = self.provider.get()
@@ -813,6 +891,12 @@ class ScreenChat:
         threading.Thread(target=load, daemon=True).start()
 
     def model_catalog_loaded(self, identifier, connection, models):
+        try:
+            self.store_model_catalog(identifier, connection, models)
+        finally:
+            self.agent_picker.refresh()
+
+    def store_model_catalog(self, identifier, connection, models):
         provider, mode = identifier
         current_mode, current = self.connection(provider)
         if current_mode != mode or current != connection:
@@ -844,7 +928,7 @@ class ScreenChat:
 
     def update_capture_label(self, *_args):
         custom = self.letters_only.get() or self.ai_instructions.get().strip()
-        self.capture_label.set("Capture · ▾" if custom else "Capture ▾")
+        self.capture_label.set("Capture •" if custom else "Capture")
 
     def on_instructions_changed(self, *_args):
         self.conversation_id += 1
@@ -866,9 +950,58 @@ class ScreenChat:
 
     def show_empty_transcript(self):
         self.messages.configure(state="normal")
-        self.messages.insert("1.0", "Type a message or capture an area to start.", "empty")
+        self.messages.tag_configure("empty_card", justify="center")
+        self.messages.insert("1.0", "\nWhat should we look at?\n", ("empty_title",))
+        self.messages.insert("end", "Capture part of your screen, attach a file, or just ask.\n\n", ("empty_body",))
+        actions = (("⛶", "Capture a region", "Ctrl+Shift+1", lambda: self.start_capture("select")),
+                   ("▭", "Capture the full screen", "Ctrl+Shift+2", lambda: self.start_capture("desktop")),
+                   ("📎", "Attach an image or document", "", self.choose_attachment))
+        self.empty_actions = [self.empty_action(*action) for action in actions]
+        for card in self.empty_actions:
+            index = self.messages.index("end-1c")
+            self.messages.window_create(index, window=card, pady=3)
+            self.messages.tag_add("empty_card", index)
+            self.messages.insert("end", "\n", ("empty_card",))
         self.messages.configure(state="disabled")
         self.transcript_empty = True
+
+    def empty_action(self, icon, title, keys, command):
+        card = tk.Frame(self.messages, highlightthickness=1, cursor="hand2")
+        labels = [tk.Label(card, text=icon, width=2, font=(SYMBOL_FONT, 12)),
+                  tk.Label(card, text=title, font=(UI_FONT, 10), anchor="w"),
+                  tk.Label(card, text=keys, font=(UI_FONT, 9))]
+        labels[0].pack(side="left", padx=(10, 6), pady=8)
+        labels[1].pack(side="left", fill="x", expand=True)
+        labels[2].pack(side="right", padx=(6, 12))
+
+        def paint(hover=False):
+            colors = theme.colors
+            for widget in (card, *labels):
+                widget.configure(background=colors.row_hover if hover else colors.field)
+            for label, color in zip(labels, (colors.accent, colors.foreground, colors.muted)):
+                label.configure(foreground=color)
+            card.configure(highlightbackground=colors.accent if hover else colors.border)
+
+        for widget in (card, *labels):
+            widget.bind("<Enter>", lambda _event: paint(True))
+            widget.bind("<Leave>", lambda _event: paint())
+            widget.bind("<Button-1>", lambda _event: command())
+        card.configure(width=min(340, max(220, self.messages.winfo_width() - 60)), height=38)
+        card.pack_propagate(False)
+        card.apply_theme = paint
+        paint()
+        return card
+
+    def clear_empty_transcript(self):
+        self.messages.delete("1.0", "end")
+        for card in getattr(self, "empty_actions", ()):
+            card.destroy()
+        self.empty_actions = []
+        self.transcript_empty = False
+
+    def update_send_button(self, *_args):
+        ready = bool(self.question_text.get().strip()) and not self.busy
+        self.send_button.state(["!disabled"] if ready else ["disabled"])
 
     def reset_chat(self, image=None):
         self.clear_pending_reply()
@@ -877,7 +1010,7 @@ class ScreenChat:
         self.session_path = None
         self.history.clear()
         self.messages.configure(state="normal")
-        self.messages.delete("1.0", "end")
+        self.clear_empty_transcript()
         self.show_empty_transcript()
 
     def new_chat(self):
@@ -886,7 +1019,7 @@ class ScreenChat:
         self.corner_reply.dismiss()
         self.reset_chat()
         self.question.delete(0, "end")
-        self.status.set("Text chat")
+        self.status.set("")
         self.question.focus_set()
 
     def set_attachment(self, name, *, image=None, text="", track=True):
@@ -898,7 +1031,7 @@ class ScreenChat:
         self.conversation_id += 1
         if name:
             label = name if len(name) <= 48 else name[:45] + "…"
-            self.attachment_label.configure(text=label)
+            self.attachment_label.configure(text=f"📎  {label}")
             self.attachment_row.grid()
         else:
             self.attachment_row.grid_remove()
@@ -1019,7 +1152,7 @@ class ScreenChat:
             return None
         try:
             clipboard = ImageGrab.grabclipboard()
-        except OSError:
+        except (OSError, NotImplementedError):  # Linux needs wl-paste (Wayland) or xclip (X11).
             return None
         if isinstance(clipboard, Image.Image):
             self.set_attachment("Pasted image", image=clipboard.convert("RGB"))
@@ -1037,9 +1170,10 @@ class ScreenChat:
     def update_session_menu(self):
         menu = self.session_menu
         menu.delete(0, "end")
-        menu.add_checkbutton(label="Desktop hold-to-paste", variable=self.desktop_paste,
-                             command=self.toggle_desktop_paste)
-        menu.add_separator()
+        if IS_WINDOWS:
+            menu.add_checkbutton(label="Desktop hold-to-paste", variable=self.desktop_paste,
+                                 command=self.toggle_desktop_paste)
+            menu.add_separator()
         if self.session_path is not None:
             menu.add_command(label=f"Auto-saving · {self.session_path.name}", state="disabled")
             menu.add_separator()
@@ -1112,7 +1246,7 @@ class ScreenChat:
         window.withdraw()
         window.title("Saved sessions")
         window.transient(self.root)
-        window.attributes("-toolwindow", True)
+        set_tool_window(window)
         use_native_caption(window)
         frame = ttk.Frame(window, padding=12)
         frame.pack(fill="both", expand=True)
@@ -1123,7 +1257,7 @@ class ScreenChat:
                                   background=theme.colors.surface, foreground=theme.colors.foreground,
                                   selectbackground=theme.colors.selection,
                                   selectforeground=theme.colors.foreground,
-                                  font=("Segoe UI", 11), borderwidth=0, highlightthickness=0)
+                                  font=(UI_FONT, 11), borderwidth=0, highlightthickness=0)
             if len(paths) > 9:
                 scroll = ttk.Scrollbar(listing, command=sessions.yview)
                 sessions.configure(yscrollcommand=scroll.set)
@@ -1159,7 +1293,7 @@ class ScreenChat:
             ttk.Button(frame, text="Close", command=close).pack(anchor="e", pady=(8, 0))
         self.chat_file_dialog = True
         center_dialog(window, self.root)
-        window.grab_set()
+        modal_grab(window)
         if paths:
             sessions.focus_set()
 
@@ -1168,7 +1302,7 @@ class ScreenChat:
         window.withdraw()
         window.title("Save session")
         window.transient(self.root)
-        window.attributes("-toolwindow", True)
+        set_tool_window(window)
         use_native_caption(window)
         frame = ttk.Frame(window, padding=12)
         frame.pack(fill="both", expand=True)
@@ -1199,7 +1333,7 @@ class ScreenChat:
         window.bind("<Return>", apply)
         window.bind("<Escape>", lambda event: window.destroy())
         center_dialog(window, self.root)
-        window.grab_set()
+        modal_grab(window)
         name.focus_set()
         self.root.wait_window(window)
         return path
@@ -1265,13 +1399,14 @@ class ScreenChat:
     def add_message(self, speaker, message, *, format_reply=False):
         self.messages.configure(state="normal")
         if self.transcript_empty:
-            self.messages.delete("1.0", "end")
-            self.transcript_empty = False
+            self.clear_empty_transcript()
         user_turn = speaker == "You"
         alignment = ("user_alignment",) if user_turn else ("agent_alignment",)
-        self.messages.insert("end", f"{speaker}\n", ("you" if user_turn else "agent", *alignment))
         spans = tuple(reply_spans(message)) if format_reply else ((message, None),)
-        if user_turn and not any(isinstance(style, FencedCode) for _, style in spans):
+        bubble_turn = user_turn and not any(isinstance(style, FencedCode) for _, style in spans)
+        if not bubble_turn:
+            self.messages.insert("end", f"{speaker}\n", ("you" if user_turn else "agent", *alignment))
+        if bubble_turn:
             bubble = MessageBubble(self.messages, spans)
             index = self.messages.index("end-1c")
             self.messages.window_create(index, window=bubble)
@@ -1280,7 +1415,11 @@ class ScreenChat:
             self.messages.configure(state="disabled")
             self.messages.see("end")
             return
+        after_code = False
         for text, style in spans:
+            if after_code and not isinstance(style, FencedCode):
+                text = text[1:] if text.startswith("\n") else text  # the panel already ends its line
+            after_code = isinstance(style, FencedCode)
             if isinstance(style, FencedCode):
                 margin = self.user_message_inset + 8 if user_turn else 34
                 panel = code_panel(self.messages, text, style.language,
@@ -1309,6 +1448,9 @@ class ScreenChat:
             if isinstance(panel, MessageBubble):
                 panel.fit_width(self.messages.winfo_width())
                 continue
+            if panel in self.empty_actions:
+                panel.configure(width=min(340, max(220, self.messages.winfo_width() - 60)))
+                continue
             margin = self.user_message_inset + 8 if panel.user_turn else 34
             panel.configure(width=self.code_panel_width(margin))
 
@@ -1316,7 +1458,7 @@ class ScreenChat:
         self.messages.configure(state="normal")
         self.messages.mark_set("pending_reply", "end-1c")
         self.messages.mark_gravity("pending_reply", "left")
-        self.messages.insert("end", f"{ASSISTANT_LABEL}\n", ("agent", "agent_alignment"))
+        self.messages.insert("end", f"{self.provider.get()}\n", ("agent", "agent_alignment"))
         self.messages.insert("end", "Thinking", ("body", "pending", "agent_alignment"))
         self.messages.mark_set("pending_dots", "end-1c")
         self.messages.mark_gravity("pending_dots", "left")
@@ -1377,15 +1519,18 @@ class ScreenChat:
         restore_chat = was_visible
         try:
             if mode == "select":
-                with mss.mss() as desktop:
-                    bounds = desktop.monitors[0]
+                bounds = desktop_bounds()
                 snapshot = capture(0, None)
                 box = self.pick_region(snapshot, bounds)
                 if box is None:
                     return
                 x1, y1, x2, y2 = box
                 self.region = (bounds["left"] + x1, bounds["top"] + y1, x2 - x1, y2 - y1)
-                image = snapshot.crop(box)
+                # A scaled Wayland desktop gives a larger image than the screen coordinates.
+                scale_x = snapshot.width / bounds["width"]
+                scale_y = snapshot.height / bounds["height"]
+                image = snapshot.crop((round(x1 * scale_x), round(y1 * scale_y),
+                                       round(x2 * scale_x), round(y2 * scale_y)))
             else:
                 image = capture(0, self.region if mode == "repeat" else None)
             if self.capture_response.get() == "Attach only":
@@ -1427,18 +1572,30 @@ class ScreenChat:
         overlay = tk.Toplevel(self.root)
         overlay.overrideredirect(True)
         overlay.attributes("-topmost", True)
-        overlay.geometry(f'{bounds["width"]}x{bounds["height"]}+0+0')
+        width, height = bounds["width"], bounds["height"]
+        overlay.geometry(f"{width}x{height}+0+0" if IS_WINDOWS else
+                         f'{width}x{height}+{bounds["left"]}+{bounds["top"]}')
         canvas = tk.Canvas(overlay, highlightthickness=0, cursor="cross")
         canvas.pack(fill="both", expand=True)
-        preview = ImageTk.PhotoImage(snapshot, master=overlay)
+        shown = snapshot if snapshot.size == (width, height) else \
+            snapshot.resize((width, height), Image.Resampling.LANCZOS)
+        preview = ImageTk.PhotoImage(shown, master=overlay)
         canvas.create_image(0, 0, image=preview, anchor="nw")
         overlay.update_idletasks()
-        user32 = ctypes.windll.user32
-        hwnd = int(overlay.frame(), 0)
-        if not user32.SetWindowPos(ctypes.c_void_p(hwnd), None, bounds["left"], bounds["top"],
-                                   0, 0, 0x0001 | 0x0004):
-            overlay.destroy()
-            raise RuntimeError("Could not position the region selector.")
+        if IS_WINDOWS:
+            user32 = ctypes.windll.user32
+            hwnd = int(overlay.frame(), 0)
+            if not user32.SetWindowPos(ctypes.c_void_p(hwnd), None, bounds["left"], bounds["top"],
+                                       0, 0, 0x0001 | 0x0004):
+                overlay.destroy()
+                raise RuntimeError("Could not position the region selector.")
+        else:
+            # Override-redirect windows get no focus from the window manager; take it directly.
+            overlay.wait_visibility()
+            try:
+                overlay.grab_set()
+            except tk.TclError:
+                pass
         overlay.focus_force()
         start = None
         selection = None
@@ -1455,8 +1612,8 @@ class ScreenChat:
         def release(event):
             nonlocal selection
             if start is not None:
-                x = min(max(event.x, 0), snapshot.width)
-                y = min(max(event.y, 0), snapshot.height)
+                x = min(max(event.x, 0), width)
+                y = min(max(event.y, 0), height)
                 left, right = sorted((start[0], x))
                 top, bottom = sorted((start[1], y))
                 if right - left >= 5 and bottom - top >= 5:
@@ -1495,16 +1652,18 @@ class ScreenChat:
         prompt = f"{question}\n\nAdditional instructions:\n{instructions}" if instructions else question
         self.busy = True
         self.new_chat_button.state(["disabled"])
+        self.update_send_button()
         self.status.set(f"Waiting for {provider}…")
         self.add_message("You", question, format_reply=True)
         self.show_pending_reply()
 
         def ask(provider, mode, connection):
             backend = PROVIDER_CHOICES[provider][mode]
+            api_style = backend in API_BACKENDS
             options = {"key": connection.get("key", "")} if mode == API_KEY else {}
             if connection.get("model"):
                 options["model"] = connection["model"]
-            if mode == API_KEY:
+            if api_style:
                 options.update(api_state=api_state, instructions=instructions,
                                context_budget=connection.get("context_budgets", {}).get(connection.get("model")),
                                diagnostics=self.record_api_usage)
@@ -1520,10 +1679,10 @@ class ScreenChat:
                 options.update(client=self.claude_chat, conversation_id=conversation_id)
             elif backend == "OpenCode":
                 options.update(client=self.opencode_chat, conversation_id=conversation_id)
-            answer = PROVIDERS[backend](image, history, question if mode == API_KEY else prompt, **options)
+            answer = PROVIDERS[backend](image, history, question if api_style else prompt, **options)
             if not answer:
                 raise RuntimeError("The agent returned no text.")
-            if mode == ACCOUNT:
+            if not api_style:
                 api_state.note_attachment(api_state.pending, len(history))
             return answer
 
@@ -1567,6 +1726,7 @@ class ScreenChat:
         self.clear_pending_reply()
         self.busy = False
         self.new_chat_button.state(["!disabled"])
+        self.update_send_button()
         self.status.set(f"{provider} request failed.")
         self.add_message(ASSISTANT_LABEL, error)
         if not self.question.get():
@@ -1578,6 +1738,7 @@ class ScreenChat:
         self.clear_pending_reply()
         self.busy = False
         self.new_chat_button.state(["!disabled"])
+        self.update_send_button()
         self.history.append((question, answer))
         replied = f"{provider} replied"
         if provider != requested:
@@ -1585,7 +1746,7 @@ class ScreenChat:
             if self.provider.get() == requested:
                 self.provider.set(provider)
         self.status.set(replied if self.image is None else f"{replied} · Screenshot attached")
-        self.add_message(ASSISTANT_LABEL, answer, format_reply=True)
+        self.add_message(provider, answer, format_reply=True)
         if corner and self.root.state() == "withdrawn":
             self.show_corner(answer, point, show_copy=self.corner_copy.get(),
                              allow_paste=self.corner_paste.get(),
@@ -1648,7 +1809,13 @@ def open_app_mutex(kernel, build_name, show_event):
         time.sleep(0.15)
 
 
-def main():
+CAPTURE_COMMANDS = {"region": "select", "desktop": "desktop", "repeat": "repeat"}
+
+
+def main(command=None):
+    if not IS_WINDOWS:
+        main_linux(command)
+        return
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.CreateMutexW.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR)
     kernel.CreateMutexW.restype = wintypes.HANDLE
@@ -1682,17 +1849,52 @@ def main():
         kernel.CloseHandle(show_event)
 
 
-def run_chat(show_requested):
-    ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
-    root = tk.Tk()
+def main_linux(command):
+    """Linux has no global hotkey API under Wayland, so a control socket takes the
+    commands that desktop keyboard shortcuts send through surmuy_ctl.py."""
+    from instance import AlreadyRunning, ControlServer, send
+
+    commands = queue.SimpleQueue()
+    try:
+        server = ControlServer(commands.put)
+    except AlreadyRunning:
+        send(command or "show")
+        return
+    try:
+        run_chat(lambda: False, commands, start_command=command)
+    finally:
+        server.close()
+
+
+def run_chat(show_requested, commands=None, start_command=None):
+    if IS_WINDOWS:
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    # The class name lets Linux desktops match the window to its launcher.
+    root = tk.Tk() if IS_WINDOWS else tk.Tk(className="SurMuy")
     chat = ScreenChat(root)
     ocr_worker = None
     tray = None
     quit_hook = None
 
+    def handle_command(command):
+        if command == "show":
+            if not chat.capturing:
+                chat.show()
+        elif command == "toggle":
+            chat.toggle()
+        elif command in CAPTURE_COMMANDS:
+            chat.start_capture(CAPTURE_COMMANDS[command])
+        elif command == "quit":
+            root.quit()
+        elif command.startswith("ocr-"):
+            if ocr_worker is None or not send_ocr_command(ocr_worker, command.removeprefix("ocr-")):
+                chat.status.set("OCR is not running.")
+
     def check_launcher():
         if not chat.capturing and show_requested():
             chat.show()
+        while commands is not None and not commands.empty():
+            handle_command(commands.get_nowait())
         if ocr_worker is not None and ocr_worker[0].poll() is not None:
             chat.ocr_status.set("OCR stopped")
         root.after(150, check_launcher)
@@ -1703,30 +1905,37 @@ def run_chat(show_requested):
         root.after(5000, retry_tray)
 
     try:
-        hotkeys = {
-            win32con.VK_SPACE: ("Space", lambda: chat.events.put((chat.toggle, ()))),
-            ord("1"): ("1", lambda: chat.events.put((chat.start_capture, ("select",)))),
-            ord("2"): ("2", lambda: chat.events.put((chat.start_capture, ("desktop",)))),
-            ord("3"): ("3", lambda: chat.events.put((chat.start_capture, ("repeat",)))),
-        }
-        tray = ReaderTray(ICON_FILE, lambda: chat.events.put((chat.show, ())),
-                          lambda: chat.events.put((root.quit, ())), hotkeys)
-        if tray.unavailable_keys:
-            chat.status.set("Unavailable shortcuts: " + ", ".join(tray.unavailable_keys))
+        if IS_WINDOWS:
+            from reader_tray import ReaderTray
+
+            hotkeys = {
+                win32con.VK_SPACE: ("Space", lambda: chat.events.put((chat.toggle, ()))),
+                ord("1"): ("1", lambda: chat.events.put((chat.start_capture, ("select",)))),
+                ord("2"): ("2", lambda: chat.events.put((chat.start_capture, ("desktop",)))),
+                ord("3"): ("3", lambda: chat.events.put((chat.start_capture, ("repeat",)))),
+            }
+            tray = ReaderTray(ICON_FILE, lambda: chat.events.put((chat.show, ())),
+                              lambda: chat.events.put((root.quit, ())), hotkeys)
+            if tray.unavailable_keys:
+                chat.status.set("Unavailable shortcuts: " + ", ".join(tray.unavailable_keys))
         try:
             ocr_worker = start_ocr_worker()
-            chat.ocr_status.set("OCR ready")
+            chat.ocr_status.set("OCR ready" if ocr_worker is not None or IS_WINDOWS else
+                                "OCR off · install tesseract")
         except OSError as error:
             chat.ocr_status.set("OCR could not start.")
             chat.add_message("OCR", str(error))
-        quit_hook = keyboard.add_hotkey("shift+f7", chat.events.put,
-                                        args=((root.quit, ()),), trigger_on_release=True)
+        if IS_WINDOWS:
+            quit_hook = keyboard.add_hotkey("ctrl+shift+q", chat.events.put,
+                                            args=((root.quit, ()),), trigger_on_release=True)
+            root.after(5000, retry_tray)
         root.after(30, chat.drain_events)
         root.after(MATCH_SCREEN_MS, chat.follow_screen)
         root.after(150, check_launcher)
-        root.after(5000, retry_tray)
         root.after_idle(chat.load_model_catalog)
         chat.show()
+        if start_command in CAPTURE_COMMANDS:
+            root.after(400, handle_command, start_command)
         root.mainloop()
     finally:
         if chat.settings is not None:
@@ -1755,6 +1964,8 @@ def run_chat(show_requested):
 
 
 def start_ocr_worker():
+    if not IS_WINDOWS:
+        return start_ocr_worker_linux()
     legacy_scripts = {APP_DIR / "reader_daemon.py", APP_DIR / "src" / "reader_daemon.py"}
     for process in psutil.process_iter(["name", "cmdline"]):
         info = process.info
@@ -1775,8 +1986,39 @@ def start_ocr_worker():
     return process, stop_event
 
 
+def start_ocr_worker_linux():
+    """Run the OCR daemon with its commands on stdin; ending stdin stops it."""
+    import shutil
+
+    if not shutil.which("tesseract"):
+        return None
+    command = [sys.executable, "-B", str(Path(__file__).resolve()), "--ocr-worker", "-"]
+    env = {**os.environ, "SCREEN_READER_DATA_DIR": str(APP_DIR)}
+    process = subprocess.Popen(command, cwd=APP_DIR, env=env, stdin=subprocess.PIPE,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
+    return process, None
+
+
+def send_ocr_command(worker, command):
+    process, _ = worker
+    if process.poll() is not None or process.stdin is None:
+        return False
+    try:
+        process.stdin.write(command + "\n")
+        process.stdin.flush()
+    except OSError:
+        return False
+    return True
+
+
 def stop_ocr_worker(process, stop_event):
-    win32event.SetEvent(stop_event)
+    if stop_event is None:
+        try:
+            process.stdin.close()
+        except OSError:
+            pass
+    else:
+        win32event.SetEvent(stop_event)
     try:
         process.wait(timeout=6)
     except subprocess.TimeoutExpired:
@@ -1795,22 +2037,29 @@ def run_ocr_worker(event_name):
     import reader_daemon
 
     shutdown = threading.Event()
-    shutdown_handle = win32event.OpenEvent(win32con.SYNCHRONIZE, False, event_name)
+    if IS_WINDOWS:
+        shutdown_handle = win32event.OpenEvent(win32con.SYNCHRONIZE, False, event_name)
 
-    def await_shutdown():
-        win32event.WaitForSingleObject(shutdown_handle, win32event.INFINITE)
-        shutdown.set()
+        def await_shutdown():
+            win32event.WaitForSingleObject(shutdown_handle, win32event.INFINITE)
+            shutdown.set()
 
-    threading.Thread(target=await_shutdown, daemon=True).start()
+        threading.Thread(target=await_shutdown, daemon=True).start()
+    else:
+        threading.Thread(target=reader_daemon.follow_commands, args=(sys.stdin, shutdown),
+                         daemon=True).start()
     logs = APP_DIR / "logs"
     logs.mkdir(exist_ok=True)
     with (logs / "daemon.log").open("a", encoding="utf-8", buffering=1) as log:
         sys.stdout = sys.stderr = log
-        reader_daemon.main(shutdown)
+        reader_daemon.main(shutdown, hotkeys=IS_WINDOWS)
 
 
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--ocr-worker":
         run_ocr_worker(sys.argv[2])
     else:
-        main()
+        arguments = argparse.ArgumentParser(description="SurMuy screenshot chat.")
+        arguments.add_argument("--command", choices=("show", "toggle", *CAPTURE_COMMANDS),
+                               help="Run this action once the app is open (Linux).")
+        main(arguments.parse_args().command)

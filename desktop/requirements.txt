@@ -1,2 +1,3 @@
 Pillow>=10
 pdfminer.six
+mss

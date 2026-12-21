@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 from urllib.error import HTTPError
@@ -13,9 +14,10 @@ from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 from api_context import ApiContext, RequestContext, RESPONSE_RESERVE, bounded_budget, estimate_input, summarize
-from local_agents import (AUTOMATIC_MODEL, ClaudeChat, CodexUnavailable, ask_gemini_account, claude_account_models, codex_environment, codex_executable, connect_codex,
-                          list_codex_models, list_gemini_account_models)
-from local_agents import OpenCodeChat, opencode_models
+from desktop import hidden_process
+from local_agents import (AUTOMATIC_MODEL, ClaudeChat, CodexUnavailable, OpenCodeChat, ask_gemini_account,
+                          claude_account_models, codex_environment, codex_executable, connect_codex,
+                          list_codex_models, list_gemini_account_models, opencode_models)
 from quota import QuotaExceeded, is_quota_message
 
 
@@ -25,6 +27,19 @@ INSTRUCTIONS = (
     "from attachments, run commands, call tools, or access files."
 )
 GEMINI_MODELS = "https://generativelanguage.googleapis.com/v1beta/models"
+# The key also lists speech, image, music, agent and tool-tuned models; the chat needs none of them.
+GEMINI_SKIP = ("embedding", "tts", "image", "audio", "live", "robotics", "transcribe", "computer-use",
+               "customtools", "nano-banana")
+GEMINI_VERSION = re.compile(r"gemini-(\d+(?:\.\d+)?)-")
+
+
+def gemini_order(name):
+    """The -latest aliases first, then newest version first, stable before preview; other lines last."""
+    version = GEMINI_VERSION.match(name)
+    group = 0 if name.endswith("-latest") else 1 if version else 2
+    return group, -float(version.group(1)) if version else 0, "preview" in name, name
+
+
 OPENAI_API = "https://api.openai.com/v1"
 CLAUDE_API = "https://api.anthropic.com/v1"
 OPENCODE_INFERENCE = "https://opencode.ai/inference"
@@ -37,10 +52,12 @@ COMPATIBLE_APIS = {
 PROVIDER_CHOICES = {
     "OpenAI": {ACCOUNT: "Codex", API_KEY: "OpenAI API"},
     "Gemini": {ACCOUNT: "Gemini sign-in", API_KEY: "Gemini API"},
-    "Claude": {API_KEY: "Claude", ACCOUNT: "Claude Code"},
+    "Claude": {ACCOUNT: "Claude Code", API_KEY: "Claude"},
     "OpenCode": {ACCOUNT: "OpenCode", API_KEY: "OpenCode API"},
     **{name: {API_KEY: name} for name in (*COMPATIBLE_APIS, "Custom API")},
 }
+# Backends that call a provider's HTTP API directly, whatever their sign-in.
+API_BACKENDS = {"Gemini API", "OpenAI API", "Claude", "OpenCode API", *COMPATIBLE_APIS, "Custom API"}
 
 
 def conversation(history, question, attachment=None):
@@ -74,7 +91,7 @@ def ask_codex(image, history, question, *, model=None, client=None, conversation
              "--output-last-message", str(answer), *model_option, *attachments, "--", "-"],
             input=initial_prompt,
             cwd=folder, env=codex_environment(), capture_output=True, encoding="utf-8", errors="replace",
-            creationflags=subprocess.CREATE_NO_WINDOW, timeout=120,
+            timeout=120, **hidden_process(),
         )
         if result.returncode or not answer.is_file():
             detail = next((line.strip() for line in reversed(result.stderr.splitlines())
@@ -99,6 +116,7 @@ def api_request(provider, url, key, payload=None, timeout=20):
         with urlopen(request, timeout=timeout) as response:
             return json.load(response)
     except HTTPError as error:
+        # Gemini, Claude and OpenAI-style APIs all put a readable reason in error.message.
         try:
             raw = error.read(16384)
         except OSError:
@@ -109,18 +127,25 @@ def api_request(provider, url, key, payload=None, timeout=20):
         exhausted = error.code in (402, 429) or (
             error.code in (400, 403) and is_quota_message(raw.decode("utf-8", "replace")))
         failure = QuotaExceeded if exhausted else RuntimeError
-        if provider == "Gemini API":
-            try:
-                body = json.loads(raw)
-                detail = body.get("error", {}) if isinstance(body, dict) else {}
-                message = detail.get("message", "") if isinstance(detail, dict) else ""
-                status = detail.get("status", "") if isinstance(detail, dict) else ""
-            except ValueError:
-                message = status = ""
-            if isinstance(message, str) and message.strip():
-                message = message.replace(key, "[redacted]") if key else message
-                status = f" {status}" if isinstance(status, str) and status.isascii() and status.replace("_", "").isalpha() else ""
-                raise failure(f"{provider} returned HTTP {error.code}{status}. {' '.join(message.split())[:500]}") from error
+        try:
+            body = json.loads(raw)
+            detail = body.get("error", {}) if isinstance(body, dict) else {}
+            message = detail.get("message", "") if isinstance(detail, dict) else ""
+            status = detail.get("status", "") if isinstance(detail, dict) else ""
+        except ValueError:
+            message = status = ""
+        if isinstance(message, str) and message.strip():
+            status = f" {status}" if isinstance(status, str) and status.isascii() and status.replace("_", "").isalpha() else ""
+            message = ' '.join(message.split())[:500]
+            if provider == "Claude" and "credit balance is too low" in message:
+                raise failure(
+                    "Claude needs API credits on the Claude Console account behind this key, and it has none. "
+                    "With a Claude Pro or Max plan, use ⚙ › Claude › Account sign-in (Claude Code) instead. "
+                    "For free answers, switch the agent to Gemini (⚙ › Gemini › Sign in with Google). "
+                    "Or add credits at https://platform.claude.com/settings/billing."
+                ) from error
+            message = message.replace(key, "[redacted]") if key and len(key) >= 8 else message
+            raise failure(f"{provider} returned HTTP {error.code}{status}. {message}") from error
         raise failure(
             f"{provider} returned HTTP {error.code}. Check the API key, model access, and quota."
         ) from error
@@ -194,12 +219,12 @@ def list_models(provider, key="", *, base_url="", connect=False, cancel=None):
         result = api_request(provider, f"{GEMINI_MODELS}?{query}", key)
         for model in result.get("models", []):
             name = model.get("name", "").removeprefix("models/")
-            if "generateContent" in model.get("supportedGenerationMethods", []) and name:
-                if not any(kind in name for kind in ("embedding", "-tts", "image", "audio", "live", "robotics")):
-                    discovered.add(name)
+            if ("generateContent" in model.get("supportedGenerationMethods", []) and name.startswith("gemini-")
+                    and not any(kind in name for kind in GEMINI_SKIP)):
+                discovered.add(name)
         page = result.get("nextPageToken")
         if not page:
-            return sorted(discovered)
+            return sorted(discovered, key=gemini_order)
 
 
 def encode_image(image):

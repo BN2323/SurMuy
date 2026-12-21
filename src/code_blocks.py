@@ -14,6 +14,7 @@ from pygments.lexers.css import CssLexer
 from pygments.token import Comment, Keyword, Name, Number, String
 
 import theme
+from desktop import MONO_FONT, semibold
 
 
 LEXERS = {
@@ -66,7 +67,7 @@ def code_panel(parent, code, language, *, width):
     panel.rowconfigure(1, weight=1)
     heading = tk.Frame(panel)
     heading.grid(row=0, column=0, sticky="ew", padx=1, pady=(1, 0))
-    title = tk.Label(heading, text=language or "Code", font=("Segoe UI Semibold", 9), padx=9)
+    title = tk.Label(heading, text=language or "Code", font=semibold(9), padx=9)
     title.pack(side="left")
     copy = tk.Button(heading, text="Copy code", compound="none", cursor="hand2",
                      relief="flat", overrelief="flat", bd=0, padx=5, pady=3, highlightthickness=1)
@@ -84,7 +85,7 @@ def code_panel(parent, code, language, *, width):
     body = tk.Frame(panel)
     body.grid(row=1, column=0, sticky="nsew", padx=1, pady=(0, 1))
     lexer = LEXERS.get(language.casefold())
-    code_font = font.Font(root=parent, family="Consolas", size=10)
+    code_font = font.Font(root=parent, family=MONO_FONT, size=10)
     editor = tk.Text(body, wrap="none" if lexer else "word", width=1, height=1,
                      font=code_font, padx=9, pady=7, borderwidth=0, highlightthickness=0)
     editor.pack(side="left", fill="both", expand=True)
