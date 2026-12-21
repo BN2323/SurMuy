@@ -34,8 +34,10 @@ local until you send a message.
 New sessions are saved manually by default. Turn on **Sessions → Auto-save new
 sessions** to save each new chat after its first completed reply, with a title
 derived locally from your first message.
-Turn on **Sessions → Light mode** to switch from the dark colors. The choice is
-remembered the next time you open the app.
+Choose **Dark**, **Light**, or **Match screen** under **Sessions → Theme**.
+Match screen checks whether the monitor is mostly light or dark, then colors the
+panel and corner answers to suit. It keeps checking while the panel is open. The
+check runs on this PC and the sampled pixels are not saved or sent.
 API-key requests use the selected model's **Context budget (tokens)** in AI
 settings, with 2,048 tokens reserved for its reply. The app sends recent
 turns and a reusable summary of any earlier turns it compacted. The full

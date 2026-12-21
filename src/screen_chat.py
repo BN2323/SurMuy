@@ -23,6 +23,7 @@ import win32con
 import win32api
 import win32event
 import win32gui
+import win32ui
 from PIL import Image, ImageDraw, ImageGrab, ImageTk
 from pywintypes import error as WindowsError
 
@@ -38,6 +39,7 @@ from provider_settings import ProviderSettings, load_preferences, save_preferenc
 from quota import is_quota_error
 from read_screen import capture
 from reader_tray import ReaderTray
+from screen_tone import is_light, sample_monitor
 from reply_format import FencedCode, reply_spans
 from vision_agents import ACCOUNT, API_KEY, AUTOMATIC_MODEL, PROVIDER_CHOICES, PROVIDERS, list_models
 from window_chrome import center_dialog, color_caption, use_native_caption
@@ -71,6 +73,8 @@ LETTERS_ONLY = (
 APP_FILE = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve()
 ICON_FILE = Path(__file__).with_name("screen_reader.ico")
 ASSISTANT_LABEL = "Assistant"
+THEMES = {"dark": "Dark", "light": "Light", "auto": "Match screen"}
+MATCH_SCREEN_MS = 1500
 
 
 def is_z_gesture(xs, ys):
@@ -336,8 +340,10 @@ class ScreenChat:
         self.recent_sessions = self.read_recent_sessions()
         self.auto_save_new = tk.BooleanVar(value=self.read_preference("auto_save_new"))
         self.auto_switch = tk.BooleanVar(value=self.read_preference("auto_switch"))
-        self.light_mode = tk.BooleanVar(value=self.read_preference("light_mode"))
-        theme.use_light(self.light_mode.get())
+        saved_theme = self.read_preference("theme", "dark")
+        self.theme_choice = tk.StringVar(value=saved_theme if saved_theme in THEMES else "dark")
+        self.pending_tone = None
+        theme.use_light(self.theme_choice.get() == "light")
         self.provider = tk.StringVar(value="OpenAI")
         self.profiles = {}
         self.catalogs = {}
@@ -483,7 +489,7 @@ class ScreenChat:
             gesture_progress["value"] = 100
             message = f"Mouse {gesture_shape.get()} detected"
             gesture_hint.set(message)
-            self.corner_reply.show(message, (x, y), copyable=False)
+            self.show_corner(message, (x, y), copyable=False)
             gesture_timer = root.after(650, finish_circle_capture)
 
         capture_menu.add_checkbutton(label="Mouse gesture captures desktop", variable=mouse_capture,
@@ -579,6 +585,10 @@ class ScreenChat:
         add_tooltip(self.new_chat_button, "New chat  ·  Ctrl+N")
         chat_files = ttk.Menubutton(health, text="Sessions ▾", width=0, style="Provider.TMenubutton")
         chat_files.pack(side="left", padx=(0, 6))
+        self.theme_menu = tk.Menu(chat_files, tearoff=False)
+        for value, label in THEMES.items():
+            self.theme_menu.add_radiobutton(label=label, value=value, variable=self.theme_choice,
+                                            command=self.on_theme_selected)
         self.session_menu = tk.Menu(chat_files, tearoff=False, postcommand=self.update_session_menu)
         chat_files.configure(menu=self.session_menu)
         ttk.Label(health, textvariable=self.status, style="Status.TLabel").pack(side="left", padx=(4, 0))
@@ -632,12 +642,63 @@ class ScreenChat:
         self.send_button.configure(image=icon)
         self.send_icon = icon
 
-    def toggle_light_mode(self):
-        theme.use_light(self.light_mode.get())
+    def set_light(self, light):
+        self.pending_tone = None
+        if light == (theme.colors is theme.LIGHT):
+            return
+        theme.use_light(light)
         self.button_images.extend(configure_styles(self.root))
         self.apply_theme()
         color_caption(self.root)
+
+    def on_theme_selected(self):
         self.save_app_preferences()
+        if self.theme_choice.get() == "auto":
+            self.match_screen()
+        else:
+            self.set_light(self.theme_choice.get() == "light")
+
+    def screen_light(self, point=None):
+        """Judge the monitor at point, or the panel's own monitor, without counting the panel."""
+        root = self.root
+        x, y = root.winfo_rootx(), root.winfo_rooty()
+        box = (x, y, x + root.winfo_width(), y + root.winfo_height())
+        if point is None:
+            point = ((box[0] + box[2]) // 2, (box[1] + box[3]) // 2)
+        light = theme.colors is theme.LIGHT
+        try:
+            sample = sample_monitor(point, None if root.state() == "withdrawn" else box)
+        except (WindowsError, win32ui.error):  # The desktop is unavailable on the lock screen.
+            return light
+        return is_light(*sample, light)
+
+    def match_screen(self, point=None):
+        if self.theme_choice.get() == "auto":
+            self.set_light(self.screen_light(point))
+
+    def follow_screen(self):
+        """Keep an open panel matched, switching only when two checks in a row agree."""
+        self.root.after(MATCH_SCREEN_MS, self.follow_screen)
+        if (self.theme_choice.get() != "auto" or self.root.state() != "normal" or self.capturing or
+                self.settings_open() or self.chat_file_dialog):
+            self.pending_tone = None
+            return
+        light = self.screen_light()
+        if light == (theme.colors is theme.LIGHT):
+            self.pending_tone = None
+        elif self.pending_tone == light:
+            self.set_light(light)
+        else:
+            self.pending_tone = light
+
+    def show_corner(self, message, point, **options):
+        if point is None:
+            try:
+                point = win32gui.GetCursorPos()
+            except WindowsError:
+                point = (0, 0)
+        self.match_screen(point)
+        self.corner_reply.show(message, point, **options)
 
     def settings_open(self):
         return self.settings is not None and self.settings.window.winfo_exists()
@@ -991,17 +1052,17 @@ class ScreenChat:
                          command=lambda: self.chat_file_action(save=False))
         menu.add_checkbutton(label="Auto-save new sessions", variable=self.auto_save_new,
                              command=self.save_app_preferences)
-        menu.add_checkbutton(label="Light mode", variable=self.light_mode,
-                             command=self.toggle_light_mode)
+        menu.add_cascade(label="Theme", menu=self.theme_menu)
         menu.add_command(label="AI instructions…", command=self.toggle_instructions)
 
     @staticmethod
-    def read_preference(name):
+    def read_preference(name, default=False):
         try:
             saved = json.loads((APP_DIR / "chats" / ".preferences.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            return False
-        return isinstance(saved, dict) and saved.get(name) is True
+            return default
+        value = saved.get(name) if isinstance(saved, dict) else None
+        return value if type(value) is type(default) else default
 
     def save_app_preferences(self):
         try:
@@ -1009,7 +1070,7 @@ class ScreenChat:
             folder.mkdir(exist_ok=True)
             write_json(folder / ".preferences.json", {
                 "auto_save_new": self.auto_save_new.get(),
-                "light_mode": self.light_mode.get(),
+                "theme": self.theme_choice.get(),
                 "auto_switch": self.auto_switch.get(),
             })
         except OSError:
@@ -1291,6 +1352,7 @@ class ScreenChat:
 
     def show(self):
         self.corner_reply.dismiss()
+        self.match_screen()
         self.root.deiconify()
         self.root.lift()
         self.root.after_idle(self.question.focus_force)
@@ -1510,7 +1572,7 @@ class ScreenChat:
         if not self.question.get():
             self.question.insert(0, question)
         if corner and self.root.state() == "withdrawn":
-            self.corner_reply.show(f"{provider} request failed. Open chat for details.", point)
+            self.show_corner(f"{provider} request failed. Open chat for details.", point)
 
     def show_answer(self, provider, question, answer, corner, point, requested):
         self.clear_pending_reply()
@@ -1525,9 +1587,9 @@ class ScreenChat:
         self.status.set(replied if self.image is None else f"{replied} · Screenshot attached")
         self.add_message(ASSISTANT_LABEL, answer, format_reply=True)
         if corner and self.root.state() == "withdrawn":
-            self.corner_reply.show(answer, point, show_copy=self.corner_copy.get(),
-                                   allow_paste=self.corner_paste.get(),
-                                   auto_close=self.corner_auto_close.get())
+            self.show_corner(answer, point, show_copy=self.corner_copy.get(),
+                             allow_paste=self.corner_paste.get(),
+                             auto_close=self.corner_auto_close.get())
         if self.session_path is not None:
             try:
                 self.save_session_file(self.session_path)
@@ -1660,6 +1722,7 @@ def run_chat(show_requested):
         quit_hook = keyboard.add_hotkey("shift+f7", chat.events.put,
                                         args=((root.quit, ()),), trigger_on_release=True)
         root.after(30, chat.drain_events)
+        root.after(MATCH_SCREEN_MS, chat.follow_screen)
         root.after(150, check_launcher)
         root.after(5000, retry_tray)
         root.after_idle(chat.load_model_catalog)
