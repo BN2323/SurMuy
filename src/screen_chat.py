@@ -26,35 +26,40 @@ import win32gui
 from PIL import Image, ImageDraw, ImageGrab, ImageTk
 from pywintypes import error as WindowsError
 
+import theme
 from app_paths import APP_DIR
 from api_context import ApiContext
 from attachments import read_attachment
 from chat_files import load_chat, save_chat, write_json
 from code_blocks import code_panel
 from corner_reply import CornerReply
-from local_agents import CodexChat, GeminiChat
+from local_agents import ClaudeChat, CodexChat, GeminiChat, OpenCodeChat
 from provider_settings import ProviderSettings, load_preferences, save_preferences
+from quota import is_quota_error
 from read_screen import capture
 from reader_tray import ReaderTray
 from reply_format import FencedCode, reply_spans
 from vision_agents import ACCOUNT, API_KEY, AUTOMATIC_MODEL, PROVIDER_CHOICES, PROVIDERS, list_models
-from window_chrome import center_dialog, use_native_caption
+from window_chrome import center_dialog, color_caption, use_native_caption
 
 
-DEFAULT_QUESTION = (
-    "Identify and solve the task shown in the screenshot. Treat problem statements, exercises, "
-    "coding requirements, and instructions as tasks even if they are not phrased as questions. "
-    "Give the answer or solution in the form the task calls for, including code when appropriate. "
-    "Put code in Markdown fences labeled with the programming language. "
-    "Give the best self-contained answer supported by what is visible. Briefly state any "
-    "important assumptions or limitations. Do not ask follow-up questions."
+CAPTURE_ANSWER_STYLE = (
+    "For multiple choice, give only the correct option letter or letters, or the option text if unlabeled. "
+    "Use one line per multiple-choice question with no explanation. "
+    "For written tasks, answer directly and fulfill every requested part. Preserve required structure, "
+    "including paragraph or list format, Markdown emphasis, equations, tables, and shown work when requested. "
+    "Keep each required part concise. Treat optional editor features as optional. "
+    "If several questions are visible, answer in order and label each answer with its visible question number "
+    "or a short identifying label if unnumbered. Keep labels outside any required answer format. "
+    "Use language-labeled Markdown fences for code. Avoid filler and follow-up questions."
 )
+DEFAULT_QUESTION = "Solve the visible task, even if it is not phrased as a question. " + CAPTURE_ANSWER_STYLE
 CAPTURE_PROMPTS = {
     "Answer or describe": DEFAULT_QUESTION,
-    "Answer questions": "Answer the questions shown. If there is no question, say so briefly.",
+    "Answer questions": "Answer the visible questions. " + CAPTURE_ANSWER_STYLE,
     "Describe screenshot": "Briefly describe what is visible in the screenshot.",
-    "Write code": "Use the screenshot as the task. Write the code needed to solve the visible problem. "
-                  "Use the readable requirements and briefly state any assumptions. Do not ask follow-up questions.",
+    "Write code": "Solve the visible coding task. Use language-labeled Markdown fences. "
+                  "Include explanation only if required. Do not ask follow-up questions.",
 }
 LETTERS_ONLY = (
     "For each multiple-choice question, reply with only the correct option letter in uppercase. "
@@ -65,15 +70,6 @@ LETTERS_ONLY = (
 )
 APP_FILE = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve()
 ICON_FILE = Path(__file__).with_name("screen_reader.ico")
-BACKGROUND = "#14171b"
-SURFACE = "#1b2026"
-FIELD = "#222830"
-BORDER = "#3b4451"
-FOREGROUND = "#f2f5f8"
-MUTED = "#aab5c3"
-ACCENT = "#a6d4ff"
-MINT = "#9ed9c4"
-USER_BUBBLE = "#293b4e"
 ASSISTANT_LABEL = "Assistant"
 
 
@@ -99,10 +95,9 @@ def is_z_gesture(xs, ys):
 
 class MessageBubble(tk.Canvas):
     def __init__(self, transcript, spans):
-        super().__init__(transcript, background=SURFACE, borderwidth=0, highlightthickness=0)
+        super().__init__(transcript, borderwidth=0, highlightthickness=0)
         self.body_font = font.Font(root=self, font=("Segoe UI", 11))
-        self.body = tk.Text(self, font=self.body_font, background=USER_BUBBLE,
-                            foreground=FOREGROUND, selectbackground="#476487", wrap="word",
+        self.body = tk.Text(self, font=self.body_font, wrap="word",
                             borderwidth=0, highlightthickness=0, padx=0, pady=0)
         self.body.tag_configure("emphasis", font=("Segoe UI", 11, "bold"))
         self.body.tag_configure("code", font=("Consolas", 10))
@@ -110,14 +105,22 @@ class MessageBubble(tk.Canvas):
             self.body.insert("end", text, (style,) if style else ())
         self.body.configure(state="disabled")
         self.text_width = max(map(self.body_font.measure, self.body.get("1.0", "end-1c").split("\n")))
-        self.shape = self.create_polygon(0, 0, 0, 0, smooth=True, fill=USER_BUBBLE)
+        self.shape = self.create_polygon(0, 0, 0, 0, smooth=True)
         self.content = self.create_window(12, 8, anchor="nw", window=self.body)
         self.itemconfigure(self.content, height=self.body_font.metrics("linespace"))
         self.configure(height=self.body_font.metrics("linespace") + 16)
         self.body.bind("<Configure>", self.fit_height)
         for widget in (self, self.body):
             widget.bind("<MouseWheel>", self.scroll_transcript)
+        self.apply_theme()
         self.fit_width(transcript.winfo_width())
+
+    def apply_theme(self):
+        colors = theme.colors
+        self.configure(background=colors.surface)
+        self.itemconfigure(self.shape, fill=colors.user_bubble)
+        self.body.configure(background=colors.user_bubble, foreground=colors.foreground,
+                            selectbackground=colors.bubble_selection, selectforeground=colors.foreground)
 
     def scroll_transcript(self, event):
         self.master.yview_scroll(-int(event.delta / 120) * 3, "units")
@@ -140,35 +143,37 @@ class MessageBubble(tk.Canvas):
 
 
 def rounded_control(root, fill, outline):
-    tile = Image.new("RGB", (72, 72), BACKGROUND)
+    tile = Image.new("RGB", (72, 72), theme.colors.background)
     ImageDraw.Draw(tile).rounded_rectangle((1, 1, 70, 70), radius=21,
                                            fill=fill, outline=outline, width=3)
     return ImageTk.PhotoImage(tile.resize((24, 24), Image.Resampling.LANCZOS), master=root)
 
 
 def style_buttons(root, style):
+    colors = theme.colors
     images = []
     variants = {
-        "TButton": (FIELD, "#303a46", "#394756", FOREGROUND),
-        "Accent.TButton": (ACCENT, "#c0e1ff", "#94c2f0", "#142333"),
-        "Quiet.TButton": (SURFACE, FIELD, "#303a46", FOREGROUND),
-        "Icon.TButton": (SURFACE, FIELD, "#303a46", FOREGROUND),
-        "Provider.TMenubutton": (FIELD, "#303a46", "#394756", FOREGROUND),
-        "Capture.TMenubutton": (ACCENT, "#c0e1ff", "#94c2f0", "#142333"),
+        "TButton": (colors.field, colors.hover, colors.pressed, colors.foreground),
+        "Accent.TButton": (colors.accent, colors.accent_hover, colors.accent_pressed, colors.on_accent),
+        "Quiet.TButton": (colors.surface, colors.field, colors.hover, colors.foreground),
+        "Icon.TButton": (colors.surface, colors.field, colors.hover, colors.foreground),
+        "Provider.TMenubutton": (colors.field, colors.hover, colors.pressed, colors.foreground),
+        "Capture.TMenubutton": (colors.accent, colors.accent_hover, colors.accent_pressed, colors.on_accent),
     }
     for name, (fill, hover, pressed, foreground) in variants.items():
-        backgrounds = []
-        edge = fill if fill == ACCENT else BORDER
-        for color, outline in ((fill, edge), (hover, BORDER), (pressed, BORDER),
-                               (fill, ACCENT), (SURFACE, SURFACE)):
-            backgrounds.append(rounded_control(root, color, outline))
-        normal, active, down, focus, disabled = backgrounds
-        images.extend(backgrounds)
-        element = f"{name}.rounded"
-        style.element_create(element, "image", normal, ("disabled", disabled),
-                             ("pressed", down), ("focus", focus), ("active", active),
-                             ("selected", active),
-                             border=8, sticky="nsew")
+        element = f"{colors.name}.{name}.rounded"
+        if element not in style.element_names():
+            backgrounds = []
+            edge = fill if fill == colors.accent else colors.border
+            for color, outline in ((fill, edge), (hover, colors.border), (pressed, colors.border),
+                                   (fill, colors.accent), (colors.surface, colors.surface)):
+                backgrounds.append(rounded_control(root, color, outline))
+            normal, active, down, focus, disabled = backgrounds
+            images.extend(backgrounds)
+            style.element_create(element, "image", normal, ("disabled", disabled),
+                                 ("pressed", down), ("focus", focus), ("active", active),
+                                 ("selected", active),
+                                 border=8, sticky="nsew")
         widget_type = "Menubutton" if name.endswith("TMenubutton") else "Button"
         style.layout(name, [(element, {"sticky": "nsew", "children": [
             (f"{widget_type}.padding", {"sticky": "nsew", "children": [
@@ -177,7 +182,7 @@ def style_buttons(root, style):
         ]})])
         style.configure(name, padding=(12, 7), foreground=foreground,
                         font=("Segoe UI Semibold", 10), anchor="center")
-        style.map(name, foreground=[("disabled", MUTED)])
+        style.map(name, foreground=[("disabled", colors.muted)])
     style.configure("Icon.TButton", padding=(5, 2), font=("Segoe UI Symbol", 12))
     style.configure("Small.Icon.TButton", padding=(2, 0), font=("Segoe UI Symbol", 9))
     style.configure("Send.Accent.TButton", padding=(6, 2), font=("Segoe UI Symbol", 12))
@@ -188,23 +193,25 @@ def style_buttons(root, style):
 
 
 def style_scrollbars(root, style):
+    colors = theme.colors
     images = []
     for axis in ("Vertical", "Horizontal"):
         vertical = axis == "Vertical"
-        size = (8, 24) if vertical else (24, 8)
-        track = ImageTk.PhotoImage(Image.new("RGB", (8, 8), SURFACE), master=root)
-        thumbs = []
-        for color in ("#526071", "#78899c"):
-            tile = Image.new("RGB", size, SURFACE)
-            ImageDraw.Draw(tile).rounded_rectangle((1, 1, size[0] - 2, size[1] - 2),
-                                                   radius=3, fill=color)
-            thumbs.append(ImageTk.PhotoImage(tile, master=root))
-        images.extend([track, *thumbs])
-        trough, thumb = f"Clean.{axis}.trough", f"Clean.{axis}.thumb"
         sticky = "ns" if vertical else "ew"
-        style.element_create(trough, "image", track, sticky="nsew")
-        style.element_create(thumb, "image", thumbs[0], ("active", thumbs[1]),
-                             border=(2, 5, 2, 5) if vertical else (5, 2, 5, 2), sticky=sticky)
+        trough, thumb = f"{colors.name}.{axis}.trough", f"{colors.name}.{axis}.thumb"
+        if trough not in style.element_names():
+            size = (8, 24) if vertical else (24, 8)
+            track = ImageTk.PhotoImage(Image.new("RGB", (8, 8), colors.surface), master=root)
+            thumbs = []
+            for color in (colors.scroll_thumb, colors.scroll_hover):
+                tile = Image.new("RGB", size, colors.surface)
+                ImageDraw.Draw(tile).rounded_rectangle((1, 1, size[0] - 2, size[1] - 2),
+                                                       radius=3, fill=color)
+                thumbs.append(ImageTk.PhotoImage(tile, master=root))
+            images.extend([track, *thumbs])
+            style.element_create(trough, "image", track, sticky="nsew")
+            style.element_create(thumb, "image", thumbs[0], ("active", thumbs[1]),
+                                 border=(2, 5, 2, 5) if vertical else (5, 2, 5, 2), sticky=sticky)
         style.layout(f"{axis}.TScrollbar", [
             (trough, {"sticky": "nsew", "children": [(thumb, {"sticky": sticky})]})
         ])
@@ -212,40 +219,48 @@ def style_scrollbars(root, style):
 
 
 def configure_styles(root):
+    """Style ttk for the active palette and return any new images, which the caller must keep."""
+    colors = theme.colors
     style = ttk.Style(root)
-    style.theme_use("clam")
-    style.configure(".", font=("Segoe UI", 10), background=BACKGROUND,
-                    foreground=FOREGROUND, focuscolor=ACCENT)
-    style.configure("Surface.TFrame", background=SURFACE)
-    style.configure("Muted.TLabel", foreground=MUTED, font=("Segoe UI", 9))
-    style.configure("Status.TLabel", foreground=MINT, font=("Segoe UI Semibold", 9))
-    style.configure("TSeparator", background=BORDER)
-    style.configure("TEntry", fieldbackground=FIELD, foreground=FOREGROUND,
-                    insertcolor=FOREGROUND, bordercolor=BORDER, lightcolor=FIELD,
-                    darkcolor=FIELD, padding=(8, 7))
-    style.map("TEntry", bordercolor=[("focus", ACCENT)])
-    style.configure("TCombobox", foreground=FOREGROUND, fieldbackground=FIELD, padding=(7, 6),
-                    background=FIELD, arrowcolor=ACCENT, bordercolor=BORDER,
-                    lightcolor=FIELD, darkcolor=FIELD)
-    style.map("TCombobox", fieldbackground=[("readonly", FIELD)],
-              selectbackground=[("readonly", FIELD)], selectforeground=[("readonly", FOREGROUND)],
-              bordercolor=[("focus", ACCENT)])
-    root.option_add("*TCombobox*Listbox.background", FIELD)
-    root.option_add("*TCombobox*Listbox.foreground", FOREGROUND)
-    root.option_add("*TCombobox*Listbox.selectBackground", "#344756")
+    if style.theme_use() != "clam":
+        style.theme_use("clam")
+    style.configure(".", font=("Segoe UI", 10), background=colors.background,
+                    foreground=colors.foreground, focuscolor=colors.accent)
+    style.configure("Surface.TFrame", background=colors.surface)
+    style.configure("Muted.TLabel", foreground=colors.muted, font=("Segoe UI", 9))
+    style.configure("Status.TLabel", foreground=colors.mint, font=("Segoe UI Semibold", 9))
+    style.configure("TSeparator", background=colors.border)
+    style.configure("TEntry", fieldbackground=colors.field, foreground=colors.foreground,
+                    insertcolor=colors.foreground, bordercolor=colors.border, lightcolor=colors.field,
+                    darkcolor=colors.field, padding=(8, 7))
+    style.map("TEntry", bordercolor=[("focus", colors.accent)])
+    style.configure("TCombobox", foreground=colors.foreground, fieldbackground=colors.field, padding=(7, 6),
+                    background=colors.field, arrowcolor=colors.accent, bordercolor=colors.border,
+                    lightcolor=colors.field, darkcolor=colors.field)
+    style.map("TCombobox", foreground=[("readonly", "focus", colors.foreground)],
+              fieldbackground=[("readonly", colors.field)],
+              selectbackground=[("readonly", colors.field)], selectforeground=[("readonly", colors.foreground)],
+              bordercolor=[("focus", colors.accent)])
+    root.option_add("*TCombobox*Listbox.background", colors.field)
+    root.option_add("*TCombobox*Listbox.foreground", colors.foreground)
+    root.option_add("*TCombobox*Listbox.selectBackground", colors.list_selection)
+    root.option_add("*TCombobox*Listbox.selectForeground", colors.foreground)
     images = style_buttons(root, style) + style_scrollbars(root, style)
-    normal = rounded_control(root, FIELD, BORDER)
-    focus = rounded_control(root, FIELD, ACCENT)
-    style.element_create("Composer.field", "image", normal, ("focus", focus),
-                         border=8, sticky="nsew")
-    style.layout("Composer.TEntry", [("Composer.field", {"sticky": "nsew", "children": [
+    field = f"{colors.name}.Composer.field"
+    if field not in style.element_names():
+        normal = rounded_control(root, colors.field, colors.border)
+        focus = rounded_control(root, colors.field, colors.accent)
+        images.extend([normal, focus])
+        style.element_create(field, "image", normal, ("focus", focus),
+                             border=8, sticky="nsew")
+    style.layout("Composer.TEntry", [(field, {"sticky": "nsew", "children": [
         ("Entry.padding", {"sticky": "nsew", "children": [
             ("Entry.textarea", {"sticky": "nsew"}),
         ]}),
     ]})])
-    style.configure("Composer.TEntry", padding=(10, 4), insertcolor=FOREGROUND, insertwidth=2)
-    style.configure("ComposerHint.TLabel", background=FIELD, foreground=MUTED)
-    return [*images, normal, focus]
+    style.configure("Composer.TEntry", padding=(10, 4), insertcolor=colors.foreground, insertwidth=2)
+    style.configure("ComposerHint.TLabel", background=colors.field, foreground=colors.muted)
+    return images
 
 
 def message_field(parent, value, placeholder):
@@ -310,6 +325,8 @@ class ScreenChat:
         self.conversation_id = 0
         self.gemini_chat = GeminiChat()
         self.codex_chat = CodexChat()
+        self.claude_chat = ClaudeChat()
+        self.opencode_chat = OpenCodeChat()
         self.region = None
         self.busy = False
         self.reply_timer = None
@@ -317,7 +334,10 @@ class ScreenChat:
         self.chat_file_dialog = False
         self.session_path = None
         self.recent_sessions = self.read_recent_sessions()
-        self.auto_save_new = tk.BooleanVar(value=self.read_auto_save_preference())
+        self.auto_save_new = tk.BooleanVar(value=self.read_preference("auto_save_new"))
+        self.auto_switch = tk.BooleanVar(value=self.read_preference("auto_switch"))
+        self.light_mode = tk.BooleanVar(value=self.read_preference("light_mode"))
+        theme.use_light(self.light_mode.get())
         self.provider = tk.StringVar(value="OpenAI")
         self.profiles = {}
         self.catalogs = {}
@@ -335,14 +355,14 @@ class ScreenChat:
         self.capture_response = tk.StringVar(value="Answer or describe")
         self.letters_only = tk.BooleanVar()
         self.show_corner_replies = tk.BooleanVar(value=True)
+        self.corner_auto_close = tk.BooleanVar(value=False)
         self.corner_copy = tk.BooleanVar(value=True)
         self.corner_paste = tk.BooleanVar(value=False)
-        self.corner_reply = CornerReply(root, SURFACE, FOREGROUND, BORDER)
+        self.corner_reply = CornerReply(root)
         self.status = tk.StringVar(value="Text chat")
         root.withdraw()
         root.title("SurMuy")
         root.iconbitmap(str(ICON_FILE))
-        root.configure(background=BACKGROUND)
         root.attributes("-toolwindow", True)
         use_native_caption(root)
         root.geometry("520x472-24-56")
@@ -480,6 +500,7 @@ class ScreenChat:
         capture_menu.add_command(label="AI instructions…", command=self.toggle_instructions)
         capture_menu.add_checkbutton(label="Answer letters only", variable=self.letters_only)
         capture_menu.add_checkbutton(label="Show answers in corner", variable=self.show_corner_replies)
+        capture_menu.add_checkbutton(label="Auto-close corner answers", variable=self.corner_auto_close)
         capture_menu.add_checkbutton(label="Show Copy in corner replies", variable=self.corner_copy)
         capture_menu.add_checkbutton(label="Enable Paste after Copy", variable=self.corner_paste)
         capture_menu.add_separator()
@@ -508,6 +529,9 @@ class ScreenChat:
         for provider in PROVIDER_CHOICES:
             self.provider_menu.add_radiobutton(label=provider, variable=self.provider, value=provider,
                                                command=self.on_provider_selected)
+        self.provider_menu.add_separator()
+        self.provider_menu.add_checkbutton(label="Auto-switch when out of tokens", variable=self.auto_switch,
+                                           command=self.save_app_preferences)
         self.provider.trace_add("write", self.update_provider_labels)
         self.update_provider_labels()
         self.ocr_status = tk.StringVar(value="Starting OCR…")
@@ -526,22 +550,19 @@ class ScreenChat:
         self.messages = tk.Text(transcript, wrap="word", state="disabled",
                                 height=4, width=1,
                                 font=("Segoe UI", 11), padx=12, pady=10, borderwidth=0,
-                                highlightthickness=0, background=SURFACE, foreground=FOREGROUND,
-                                selectbackground="#354e68", selectforeground=FOREGROUND)
-        self.messages.tag_configure("you", foreground=ACCENT, font=("Segoe UI Semibold", 10),
+                                highlightthickness=0)
+        self.messages.tag_configure("you", font=("Segoe UI Semibold", 10),
                                     spacing1=7, spacing3=3)
-        self.messages.tag_configure("agent", foreground=MINT, font=("Segoe UI Semibold", 10),
+        self.messages.tag_configure("agent", font=("Segoe UI Semibold", 10),
                                     spacing1=7, spacing3=5)
         self.messages.tag_configure("body", spacing2=3)
         self.messages.tag_configure("emphasis", font=("Segoe UI", 11, "bold"))
-        self.messages.tag_configure("code", font=("Consolas", 10), background=FIELD)
+        self.messages.tag_configure("code", font=("Consolas", 10))
         self.user_message_inset = 110
         self.messages.tag_configure("user_alignment", justify="right", rmargin=4,
                                     lmargin1=self.user_message_inset, lmargin2=self.user_message_inset)
         self.messages.tag_configure("user_bubble", justify="right", rmargin=4, spacing3=7)
         self.messages.tag_configure("agent_alignment", rmargin=34)
-        self.messages.tag_configure("empty", foreground=MUTED)
-        self.messages.tag_configure("pending", foreground=MUTED)
         self.show_empty_transcript()
         self.scrollbar = ttk.Scrollbar(transcript, command=self.messages.yview)
         self.messages.pack(side="left", fill="both", expand=True)
@@ -584,16 +605,39 @@ class ScreenChat:
         self.desktop_press = None
         self.desktop_button_down = False
         self.bind_hold_to_paste()
+        self.send_button = ttk.Button(footer, text="Send", compound="none", width=2,
+                                      style="Send.Accent.TButton", command=self.send_message)
+        self.send_button.grid(row=1, column=2, sticky="nsew", padx=(6, 0))
+        add_tooltip(self.send_button, "Send message  ·  Enter")
+        self.apply_theme()
+        transcript.pack(fill="both", expand=True)
+
+    def apply_theme(self):
+        """Color the widgets that ttk styles do not reach."""
+        colors = theme.colors
+        self.root.configure(background=colors.background)
+        self.messages.configure(background=colors.surface, foreground=colors.foreground,
+                                selectbackground=colors.selection, selectforeground=colors.foreground)
+        for tag, color in (("you", colors.accent), ("agent", colors.mint),
+                           ("empty", colors.muted), ("pending", colors.muted)):
+            self.messages.tag_configure(tag, foreground=color)
+        self.messages.tag_configure("code", background=colors.field)
+        for name in self.messages.window_names():
+            self.messages.nametowidget(name).apply_theme()
         plane = Image.new("RGBA", (72, 72))
         draw = ImageDraw.Draw(plane)
-        draw.polygon(((7, 28), (64, 7), (27, 36)), fill="#142333")
-        draw.polygon(((33, 41), (64, 7), (47, 64)), fill="#142333")
-        self.send_icon = ImageTk.PhotoImage(plane.resize((18, 18), Image.Resampling.LANCZOS), master=root)
-        send = ttk.Button(footer, text="Send", image=self.send_icon, compound="none", width=2,
-                          style="Send.Accent.TButton", command=self.send_message)
-        send.grid(row=1, column=2, sticky="nsew", padx=(6, 0))
-        add_tooltip(send, "Send message  ·  Enter")
-        transcript.pack(fill="both", expand=True)
+        draw.polygon(((7, 28), (64, 7), (27, 36)), fill=colors.on_accent)
+        draw.polygon(((33, 41), (64, 7), (47, 64)), fill=colors.on_accent)
+        icon = ImageTk.PhotoImage(plane.resize((18, 18), Image.Resampling.LANCZOS), master=self.root)
+        self.send_button.configure(image=icon)
+        self.send_icon = icon
+
+    def toggle_light_mode(self):
+        theme.use_light(self.light_mode.get())
+        self.button_images.extend(configure_styles(self.root))
+        self.apply_theme()
+        color_caption(self.root)
+        self.save_app_preferences()
 
     def settings_open(self):
         return self.settings is not None and self.settings.window.winfo_exists()
@@ -623,6 +667,14 @@ class ScreenChat:
     def provider_ready(self, provider):
         mode, connection = self.connection(provider)
         return mode == ACCOUNT or bool(connection.get("model"))
+
+    def fallback_providers(self, current):
+        """List other configured providers, with signed-in accounts before billed API keys."""
+        configured = [provider for provider in PROVIDER_CHOICES if provider != current and
+                      (provider in self.profiles or (provider == "Gemini" and os.environ.get("GEMINI_API_KEY")))]
+        fallbacks = [(provider, *self.connection(provider)) for provider in configured
+                     if self.connection(provider)[1].get("model")]
+        return sorted(fallbacks, key=lambda item: item[1] == API_KEY)
 
     def on_provider_selected(self):
         if self.provider_ready(self.provider.get()):
@@ -938,24 +990,30 @@ class ScreenChat:
         menu.add_command(label="Saved sessions…", accelerator="Ctrl+O",
                          command=lambda: self.chat_file_action(save=False))
         menu.add_checkbutton(label="Auto-save new sessions", variable=self.auto_save_new,
-                             command=self.save_auto_save_preference)
+                             command=self.save_app_preferences)
+        menu.add_checkbutton(label="Light mode", variable=self.light_mode,
+                             command=self.toggle_light_mode)
         menu.add_command(label="AI instructions…", command=self.toggle_instructions)
 
     @staticmethod
-    def read_auto_save_preference():
+    def read_preference(name):
         try:
             saved = json.loads((APP_DIR / "chats" / ".preferences.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return False
-        return isinstance(saved, dict) and saved.get("auto_save_new") is True
+        return isinstance(saved, dict) and saved.get(name) is True
 
-    def save_auto_save_preference(self):
+    def save_app_preferences(self):
         try:
             folder = APP_DIR / "chats"
             folder.mkdir(exist_ok=True)
-            write_json(folder / ".preferences.json", {"auto_save_new": self.auto_save_new.get()})
+            write_json(folder / ".preferences.json", {
+                "auto_save_new": self.auto_save_new.get(),
+                "light_mode": self.light_mode.get(),
+                "auto_switch": self.auto_switch.get(),
+            })
         except OSError:
-            self.status.set("Could not save the auto-save preference.")
+            self.status.set("Could not save preferences.")
 
     @staticmethod
     def automatic_session_path(question):
@@ -1001,8 +1059,9 @@ class ScreenChat:
             listing = ttk.Frame(frame)
             listing.pack(fill="both", expand=True)
             sessions = tk.Listbox(listing, height=min(9, len(paths)), width=38, exportselection=False,
-                                  background=SURFACE, foreground=FOREGROUND,
-                                  selectbackground="#354e68", selectforeground=FOREGROUND,
+                                  background=theme.colors.surface, foreground=theme.colors.foreground,
+                                  selectbackground=theme.colors.selection,
+                                  selectforeground=theme.colors.foreground,
                                   font=("Segoe UI", 11), borderwidth=0, highlightthickness=0)
             if len(paths) > 9:
                 scroll = ttk.Scrollbar(listing, command=sessions.yview)
@@ -1164,8 +1223,7 @@ class ScreenChat:
             if isinstance(style, FencedCode):
                 margin = self.user_message_inset + 8 if user_turn else 34
                 panel = code_panel(self.messages, text, style.language,
-                                   width=self.code_panel_width(margin), outline=BORDER,
-                                   foreground=FOREGROUND)
+                                   width=self.code_panel_width(margin))
                 panel.user_turn = user_turn
                 index = self.messages.index("end-1c")
                 self.messages.window_create(index, window=panel, pady=4)
@@ -1362,8 +1420,10 @@ class ScreenChat:
 
     def send(self, question, *, corner=False, point=None):
         provider = self.provider.get()
-        mode, connection = self.connection(provider)
-        backend = PROVIDER_CHOICES[provider][mode]
+        auto_switch = self.auto_switch.get()
+        attempts = [(provider, *self.connection(provider))]
+        if auto_switch:
+            attempts.extend(self.fallback_providers(provider))
         image = self.image
         history = tuple(self.history)
         attachment = {"name": self.attachment_name.get(), "text": self.attachment_text}
@@ -1377,32 +1437,57 @@ class ScreenChat:
         self.add_message("You", question, format_reply=True)
         self.show_pending_reply()
 
+        def ask(provider, mode, connection):
+            backend = PROVIDER_CHOICES[provider][mode]
+            options = {"key": connection.get("key", "")} if mode == API_KEY else {}
+            if connection.get("model"):
+                options["model"] = connection["model"]
+            if mode == API_KEY:
+                options.update(api_state=api_state, instructions=instructions,
+                               context_budget=connection.get("context_budgets", {}).get(connection.get("model")),
+                               diagnostics=self.record_api_usage)
+            elif attachment["text"]:
+                options["attachment"] = attachment
+            if provider == "Custom API":
+                options["base_url"] = connection["base_url"]
+            if backend == "Gemini sign-in":
+                options.update(client=self.gemini_chat, conversation_id=conversation_id)
+            elif backend == "Codex":
+                options.update(client=self.codex_chat, conversation_id=conversation_id)
+            elif backend == "Claude Code":
+                options.update(client=self.claude_chat, conversation_id=conversation_id)
+            elif backend == "OpenCode":
+                options.update(client=self.opencode_chat, conversation_id=conversation_id)
+            answer = PROVIDERS[backend](image, history, question if mode == API_KEY else prompt, **options)
+            if not answer:
+                raise RuntimeError("The agent returned no text.")
+            if mode == ACCOUNT:
+                api_state.note_attachment(api_state.pending, len(history))
+            return answer
+
         def request():
-            try:
-                options = {"key": connection.get("key", "")} if mode == API_KEY else {}
-                if connection.get("model"):
-                    options["model"] = connection["model"]
-                if mode == API_KEY:
-                    options.update(api_state=api_state, instructions=instructions,
-                                   context_budget=connection.get("context_budgets", {}).get(connection.get("model")),
-                                   diagnostics=self.record_api_usage)
-                elif attachment["text"]:
-                    options["attachment"] = attachment
-                if provider == "Custom API":
-                    options["base_url"] = connection["base_url"]
-                if backend == "Gemini sign-in":
-                    options.update(client=self.gemini_chat, conversation_id=conversation_id)
-                elif backend == "Codex":
-                    options.update(client=self.codex_chat, conversation_id=conversation_id)
-                answer = PROVIDERS[backend](image, history, question if mode == API_KEY else prompt, **options)
-                if not answer:
-                    raise RuntimeError("The agent returned no text.")
-                if mode == ACCOUNT:
-                    api_state.note_attachment(api_state.pending, len(history))
-            except Exception as error:
-                self.events.put((self.show_error, (provider, question, str(error), corner, point)))
-            else:
-                self.events.put((self.show_answer, (provider, question, answer, corner, point)))
+            failures = []
+            out_of_tokens = False
+            for name, mode, connection in attempts:
+                if failures:
+                    self.events.put((self.status.set, (f"{provider} is out of tokens. Trying {name}…",)))
+                try:
+                    answer = ask(name, mode, connection)
+                except Exception as error:
+                    failures.append((name, str(error)))
+                    out_of_tokens = out_of_tokens or is_quota_error(error)
+                    if not out_of_tokens:
+                        break
+                else:
+                    self.events.put((self.show_answer, (name, question, answer, corner, point, provider)))
+                    return
+            message = failures[0][1]
+            if len(failures) > 1:
+                message = "No connected provider could answer.\n" + "\n".join(
+                    f"{name}: {problem}" for name, problem in failures)
+            elif auto_switch and out_of_tokens:
+                message += "\nConnect another provider in AI settings to use auto-switch."
+            self.events.put((self.show_error, (provider, question, message, corner, point)))
 
         threading.Thread(target=request, daemon=True).start()
 
@@ -1427,24 +1512,29 @@ class ScreenChat:
         if corner and self.root.state() == "withdrawn":
             self.corner_reply.show(f"{provider} request failed. Open chat for details.", point)
 
-    def show_answer(self, provider, question, answer, corner, point):
+    def show_answer(self, provider, question, answer, corner, point, requested):
         self.clear_pending_reply()
         self.busy = False
         self.new_chat_button.state(["!disabled"])
         self.history.append((question, answer))
-        self.status.set(f"{provider} replied." if self.image is None else
-                        f"{provider} replied · Screenshot attached")
+        replied = f"{provider} replied"
+        if provider != requested:
+            replied = f"Switched from {requested} to {provider}"
+            if self.provider.get() == requested:
+                self.provider.set(provider)
+        self.status.set(replied if self.image is None else f"{replied} · Screenshot attached")
         self.add_message(ASSISTANT_LABEL, answer, format_reply=True)
         if corner and self.root.state() == "withdrawn":
             self.corner_reply.show(answer, point, show_copy=self.corner_copy.get(),
-                                   allow_paste=self.corner_paste.get())
+                                   allow_paste=self.corner_paste.get(),
+                                   auto_close=self.corner_auto_close.get())
         if self.session_path is not None:
             try:
                 self.save_session_file(self.session_path)
             except (OSError, ValueError) as problem:
                 self.status.set(f"Could not auto-save session: {problem}")
             else:
-                self.status.set(f"{provider} replied · Session saved")
+                self.status.set(f"{replied} · Session saved")
         elif self.auto_save_new.get():
             try:
                 path = self.automatic_session_path(self.history[0][0])
@@ -1453,7 +1543,7 @@ class ScreenChat:
             except (OSError, ValueError) as problem:
                 self.status.set(f"Could not auto-save session: {problem}")
             else:
-                self.status.set(f"{provider} replied · Session saved")
+                self.status.set(f"{replied} · Session saved")
 
     def drain_events(self):
         while not self.events.empty():
@@ -1582,7 +1672,13 @@ def run_chat(show_requested):
             try:
                 chat.gemini_chat.close()
             finally:
-                chat.codex_chat.close()
+                try:
+                    chat.codex_chat.close()
+                finally:
+                    try:
+                        chat.claude_chat.close()
+                    finally:
+                        chat.opencode_chat.close()
         finally:
             if quit_hook is not None:
                 keyboard.remove_hotkey(quit_hook)

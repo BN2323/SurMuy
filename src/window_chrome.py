@@ -6,15 +6,21 @@ import win32api
 import win32con
 import win32gui
 
+import theme
+
+
+def color_caption(window):
+    dark = ctypes.c_int(theme.colors is theme.DARK)
+    ctypes.windll.dwmapi.DwmSetWindowAttribute(
+        ctypes.c_void_p(int(window.frame(), 0)), 20,
+        ctypes.byref(dark), ctypes.sizeof(dark),
+    )
+
 
 def use_native_caption(window):
     def mapped(event):
         if event.widget is window:
-            enabled = ctypes.c_int(1)
-            ctypes.windll.dwmapi.DwmSetWindowAttribute(
-                ctypes.c_void_p(int(window.frame(), 0)), 20,
-                ctypes.byref(enabled), ctypes.sizeof(enabled),
-            )
+            color_caption(window)
 
     window.bind("<Map>", mapped, add="+")
 

@@ -1,6 +1,7 @@
 """Use installed agent CLIs with their own account sign-in."""
 
 from contextlib import ExitStack, contextmanager
+import base64
 from collections import deque
 import json
 import os
@@ -11,6 +12,9 @@ import subprocess
 import tempfile
 import threading
 import time
+from uuid import uuid4
+
+from quota import QuotaExceeded, is_quota_message
 
 
 CLIENT = {"name": "screen_reader", "title": "SurMuy", "version": "1.0"}
@@ -28,6 +32,196 @@ def codex_executable():
     return find_executable("codex.exe", (
         Path(os.environ.get("LOCALAPPDATA", "")) / "Programs/OpenAI/Codex/bin/codex.exe",
     ))
+
+
+def opencode_executable():
+    return find_executable("opencode.exe", (
+        Path(os.environ.get("USERPROFILE", "")) / ".opencode/bin/opencode.exe",
+    ))
+
+
+def opencode_models(*, connect=False, cancel=None):
+    executable = opencode_executable()
+    with tempfile.TemporaryDirectory(prefix="surmuy-opencode-setup-") as folder:
+        if connect:
+            with subprocess.Popen([executable, "auth", "login"], cwd=folder,
+                                  creationflags=subprocess.CREATE_NEW_CONSOLE) as process:
+                deadline = time.monotonic() + 180
+                while process.poll() is None:
+                    if (cancel is not None and cancel.is_set()) or time.monotonic() >= deadline:
+                        process.terminate()
+                        raise RuntimeError("OpenCode sign-in was cancelled or timed out.")
+                    time.sleep(.25)
+                if process.returncode:
+                    raise RuntimeError("OpenCode sign-in failed.")
+        result = subprocess.run([executable, "models"], cwd=folder, capture_output=True,
+                                encoding="utf-8", errors="replace", timeout=30,
+                                creationflags=subprocess.CREATE_NO_WINDOW)
+    if result.returncode:
+        raise RuntimeError("OpenCode could not load models. Check its provider setup.")
+    models = [line.strip() for line in result.stdout.splitlines()
+              if "/" in line and not any(char.isspace() for char in line.strip())]
+    return [AUTOMATIC_MODEL, *dict.fromkeys(models)]
+
+
+class OpenCodeChat:
+    def __init__(self):
+        self.folder = None
+        self.session = self.turn = self.image = None
+
+    def ask(self, *, conversation_id, turn, model, initial_prompt, follow_up, get_image):
+        executable = opencode_executable()
+        env = {**os.environ, "OPENCODE_PERMISSION": '{"*":"deny"}'}
+        if self.folder is None:
+            version = subprocess.run([executable, "--version"], capture_output=True, encoding="utf-8",
+                                     timeout=10, creationflags=subprocess.CREATE_NO_WINDOW).stdout.strip()
+            major = version.lstrip("v").partition(".")[0]
+            if not major.isdecimal():
+                raise RuntimeError("OpenCode version could not be identified.")
+            self.folder = tempfile.TemporaryDirectory(prefix="surmuy-opencode-")
+            config = ({"permission": {"*": "deny"}} if int(major) < 2 else
+                      {"policies": [{"action": "tool.use", "resource": "*", "effect": "deny"}]})
+            (Path(self.folder.name) / "opencode.json").write_text(json.dumps(config), encoding="utf-8")
+        resume = self.session is not None and self.turn == (conversation_id, turn, model)
+        args = [executable, "run", "--format", "json"]
+        if resume:
+            args.extend(("--session", self.session))
+        if model and model != AUTOMATIC_MODEL:
+            args.extend(("--model", model))
+        image = get_image()
+        attachment = Path(self.folder.name) / "capture.png"
+        if image and (not resume or image != self.image):
+            attachment.write_bytes(base64.b64decode(image))
+            args.extend(("--file", str(attachment)))
+        args.extend(("--", follow_up if resume else initial_prompt))
+        self.session = None
+        try:
+            result = subprocess.run(args, cwd=self.folder.name, capture_output=True, stdin=subprocess.DEVNULL, env=env,
+                                    encoding="utf-8", errors="replace", timeout=120,
+                                    creationflags=subprocess.CREATE_NO_WINDOW)
+        finally:
+            attachment.unlink(missing_ok=True)
+        messages = []
+        session = None
+        failed = bool(result.returncode)
+        problems = [result.stderr]
+        for line in result.stdout.splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            part = event.get("part")
+            if not isinstance(part, dict):
+                part = {}
+            session = event.get("sessionID") or part.get("sessionID") or session
+            if event.get("type") == "text" and isinstance(part.get("text"), str):
+                messages.append(part["text"])
+            if event.get("type") == "error":
+                failed = True
+                problems.append(line)
+        answer = "\n".join(messages).strip()
+        if failed or not answer:
+            if is_quota_message("\n".join(problems)):
+                raise QuotaExceeded("OpenCode's provider has reached its usage limit.")
+            raise RuntimeError("OpenCode could not answer. Check the connected provider and model.")
+        self.session, self.turn, self.image = session, (conversation_id, turn + 1, model), image
+        return answer
+
+    def close(self):
+        if self.folder is not None:
+            self.folder.cleanup()
+            self.folder = None
+        self.session = self.turn = self.image = None
+
+
+def claude_command(*args):
+    executable = find_executable("claude.exe", (
+        Path(os.environ.get("USERPROFILE", "")) / ".local/bin/claude.exe",
+    ))
+    env = {key: value for key, value in os.environ.items() if key not in {
+        "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+        "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY", "CLAUDECODE", "CLAUDE_CODE_SIMPLE",
+    }}
+    return [executable, *args], {"env": env, "creationflags": subprocess.CREATE_NO_WINDOW}
+
+
+def claude_account_models(*, connect=False, cancel=None):
+    command, options = claude_command("auth")
+    quiet = dict(options, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if subprocess.run([*command, "status", "--text"], timeout=10, **quiet).returncode:
+        if not connect:
+            raise RuntimeError("Sign in to Claude Code first, then load models.")
+        deadline = time.monotonic() + 180
+        with subprocess.Popen([*command, "login", "--claudeai"], **quiet) as process:
+            while process.poll() is None:
+                if (cancel is not None and cancel.is_set()) or time.monotonic() >= deadline:
+                    process.terminate()
+                    raise RuntimeError("Claude sign-in was cancelled or timed out.")
+                time.sleep(.25)
+            if process.returncode:
+                raise RuntimeError("Claude Code sign-in failed. You can sign in with claude auth login in your terminal.")
+    return [AUTOMATIC_MODEL, "sonnet", "opus", "haiku"]
+
+
+class ClaudeChat:
+    def __init__(self):
+        self.folder = None
+        self.session = None
+        self.turn = None
+        self.image = None
+
+    def ask(self, *, conversation_id, turn, model, initial_prompt, follow_up, get_image):
+        if self.folder is None:
+            self.folder = tempfile.TemporaryDirectory(prefix="surmuy-claude-")
+        resume = self.session is not None and self.turn == (conversation_id, turn, model)
+        session = self.session if resume else str(uuid4())
+        args, options = claude_command(
+            "--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+            "--tools", "", "--strict-mcp-config", "--setting-sources", "",
+            "--settings", '{"disableAllHooks":true,"autoMemoryEnabled":false}',
+            "--disable-slash-commands", "--resume" if resume else "--session-id", session,
+        )
+        if model and model != AUTOMATIC_MODEL:
+            args.extend(("--model", model))
+        content = [{"type": "text", "text": follow_up if resume else initial_prompt}]
+        image = get_image()
+        if image and (not resume or image != self.image):
+            content.append({"type": "image", "source": {
+                "type": "base64", "media_type": "image/png", "data": image,
+            }})
+        payload = {"type": "user", "message": {"role": "user", "content": content}}
+        self.session = None
+        result = subprocess.run(args, input=json.dumps(payload) + "\n", encoding="utf-8",
+                                errors="replace", capture_output=True, timeout=120,
+                                cwd=self.folder.name, **options)
+        reply = {}
+        for line in result.stdout.splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(event, dict) and event.get("type") == "result":
+                reply = event
+        answer = reply.get("result")
+        if result.returncode or reply.get("is_error") or not isinstance(answer, str) or not answer.strip():
+            detail = answer.strip() if isinstance(answer, str) else ""
+            if is_quota_message(f"{detail}\n{result.stderr}"):
+                raise QuotaExceeded(f"Claude Code has reached its usage limit. {detail}".strip())
+            raise RuntimeError("Claude Code could not answer. Check its sign-in and model access.")
+        self.session = session
+        self.turn = (conversation_id, turn + 1, model)
+        self.image = image
+        return answer.strip()
+
+    def close(self):
+        if self.folder is not None:
+            self.folder.cleanup()
+            self.folder = None
+        self.session = self.turn = None
+        self.image = None
 
 
 def gemini_executable():
@@ -88,7 +282,8 @@ class AgentRPC:
                     details = message["error"]
                     if details.get("code") == -32000 and "auth" in details.get("message", "").lower():
                         raise AgentAuthenticationRequired("Antigravity requires a Google sign-in.")
-                    raise RuntimeError(details.get("message", "The local agent rejected the request."))
+                    problem = details.get("message", "The local agent rejected the request.")
+                    raise (QuotaExceeded if is_quota_message(json.dumps(details)) else RuntimeError)(problem)
                 return message["result"]
 
     def receive(self, deadline, method, cancel):
@@ -390,7 +585,9 @@ def codex_prompt(agent, _capabilities, thread, text_prompt, image_data, cancel):
         if method == "turn/completed" and params["turn"]["id"] == turn_id:
             turn = params["turn"]
             if turn["status"] != "completed":
-                raise RuntimeError((turn.get("error") or {}).get("message", "Codex did not complete the turn."))
+                details = turn.get("error") or {}
+                problem = details.get("message", "Codex did not complete the turn.")
+                raise (QuotaExceeded if is_quota_message(json.dumps(details)) else RuntimeError)(problem)
             return (answer or "".join(deltas.get(next(reversed(deltas), None), ()))).strip()
         if params.get("turnId") != turn_id:
             continue

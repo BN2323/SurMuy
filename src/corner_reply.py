@@ -9,21 +9,22 @@ import win32api
 import win32con
 import win32gui
 from pywintypes import error
+
+import theme
 from code_blocks import insert_highlighted_code
 from reply_format import FencedCode, reply_spans
 
 
 class CornerReply:
-    def __init__(self, root, background, foreground, border):
+    def __init__(self, root):
         self.root = root
-        self.background = background
-        self.foreground = foreground
-        self.border = border
         self.window = None
         self.timer = None
 
-    def show(self, answer, point=None, *, copyable=True, show_copy=True, allow_paste=False):
+    def show(self, answer, point=None, *, copyable=True, show_copy=True, allow_paste=False,
+             auto_close=True):
         self.dismiss()
+        colors = theme.colors
         if point is None:
             try:
                 point = win32gui.GetCursorPos()
@@ -44,27 +45,27 @@ class CornerReply:
                                      for value, style in spans)
         if has_code:
             width = max(100, min(430, (right - left) * 2 // 5, right - left - 2 * gap - 48))
-        persistent = copyable and (has_code or len(text) > 320 or len(lines) > 6)
+        scrollable = has_code or len(text) > 320 or len(lines) > 6
 
         window = tk.Toplevel(self.root)
         self.window = window
         window.withdraw()
         window.overrideredirect(True)
-        window.configure(background=self.border, padx=1, pady=1)
-        content = tk.Frame(window, background=self.background)
+        window.configure(background=colors.border, padx=1, pady=1)
+        content = tk.Frame(window, background=colors.surface)
         content.pack(fill="both", expand=True)
-        if persistent or any(style for _, style in spans):
+        if scrollable or any(style for _, style in spans):
             column_width = font.Font(root=window, font=("Segoe UI", 11)).measure("0")
             columns = max(8, (width - 38) // max(1, column_width))
             height = len(lines) if code_only else sum(max(1, (len(line) + columns - 1) // columns) for line in lines)
             body = tk.Text(content, wrap="none" if code_only else "word", width=columns,
                            height=min(12, max(1, height)),
-                           background=self.background, foreground=self.foreground,
+                           background=colors.surface, foreground=colors.foreground,
                            font=("Segoe UI", 11),
                            padx=12, pady=9, borderwidth=0, highlightthickness=0)
             body.tag_configure("emphasis", font=("Segoe UI", 11, "bold"))
-            body.tag_configure("code", font=("Consolas", 10), background="#252e39",
-                               foreground="#d0e5fa")
+            body.tag_configure("code", font=("Consolas", 10), background=colors.inline_code_background,
+                               foreground=colors.inline_code_foreground)
             body.tag_configure("code_block", wrap="none")
             for value, style in spans:
                 if isinstance(style, FencedCode):
@@ -97,7 +98,7 @@ class CornerReply:
                 body.configure(xscrollcommand=horizontal_changed)
         else:
             label = tk.Label(content, text=text, justify="left", anchor="w", wraplength=width,
-                             background=self.background, foreground=self.foreground,
+                             background=colors.surface, foreground=colors.foreground,
                              font=("Segoe UI", 11), padx=14, pady=9)
             label.pack(side="left", fill="both", expand=True)
             label.bind("<Button-1>", lambda event: self.dismiss())
@@ -123,15 +124,15 @@ class CornerReply:
                 else:
                     copy.configure(text="Copied")
 
-            actions = tk.Frame(window, background=self.background)
+            actions = tk.Frame(window, background=colors.surface)
             actions.pack(fill="x")
             controls = [("×", self.dismiss)]
             if show_copy:
                 controls.append(("Copy", copy_reply))
             for title, command in controls:
                 button = tk.Button(actions, text=title, command=command,
-                                   background=self.background, foreground=self.foreground,
-                                   activebackground=self.background, activeforeground=self.foreground,
+                                   background=colors.surface, foreground=colors.foreground,
+                                   activebackground=colors.surface, activeforeground=colors.foreground,
                                    relief="flat", borderwidth=0, highlightthickness=0,
                                    cursor="hand2", font=("Segoe UI Symbol", 12), padx=8)
                 button.pack(side="right", padx=(0, 4), pady=(0, 3))
@@ -144,7 +145,7 @@ class CornerReply:
                                style | win32con.WS_EX_TOOLWINDOW | win32con.WS_EX_NOACTIVATE)
         window.deiconify()
         position()
-        if not persistent:
+        if auto_close:
             duration = max(8, min(24, 5 + len(text) // 16))
             self.timer = self.root.after(duration * 1000, self.expire)
 

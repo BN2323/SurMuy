@@ -13,8 +13,10 @@ from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 from api_context import ApiContext, RequestContext, RESPONSE_RESERVE, bounded_budget, estimate_input, summarize
-from local_agents import (AUTOMATIC_MODEL, CodexUnavailable, ask_gemini_account, codex_environment, codex_executable, connect_codex,
+from local_agents import (AUTOMATIC_MODEL, ClaudeChat, CodexUnavailable, ask_gemini_account, claude_account_models, codex_environment, codex_executable, connect_codex,
                           list_codex_models, list_gemini_account_models)
+from local_agents import OpenCodeChat, opencode_models
+from quota import QuotaExceeded, is_quota_message
 
 
 INSTRUCTIONS = (
@@ -25,6 +27,7 @@ INSTRUCTIONS = (
 GEMINI_MODELS = "https://generativelanguage.googleapis.com/v1beta/models"
 OPENAI_API = "https://api.openai.com/v1"
 CLAUDE_API = "https://api.anthropic.com/v1"
+OPENCODE_INFERENCE = "https://opencode.ai/inference"
 ACCOUNT = "Account sign-in"
 API_KEY = "API key"
 COMPATIBLE_APIS = {
@@ -34,7 +37,9 @@ COMPATIBLE_APIS = {
 PROVIDER_CHOICES = {
     "OpenAI": {ACCOUNT: "Codex", API_KEY: "OpenAI API"},
     "Gemini": {ACCOUNT: "Gemini sign-in", API_KEY: "Gemini API"},
-    **{name: {API_KEY: name} for name in ("Claude", *COMPATIBLE_APIS, "Custom API")},
+    "Claude": {API_KEY: "Claude", ACCOUNT: "Claude Code"},
+    "OpenCode": {ACCOUNT: "OpenCode", API_KEY: "OpenCode API"},
+    **{name: {API_KEY: name} for name in (*COMPATIBLE_APIS, "Custom API")},
 }
 
 
@@ -94,21 +99,29 @@ def api_request(provider, url, key, payload=None, timeout=20):
         with urlopen(request, timeout=timeout) as response:
             return json.load(response)
     except HTTPError as error:
+        try:
+            raw = error.read(16384)
+        except OSError:
+            raw = b""
+        finally:
+            error.close()
+        # Some providers report an empty balance as HTTP 400 or 403.
+        exhausted = error.code in (402, 429) or (
+            error.code in (400, 403) and is_quota_message(raw.decode("utf-8", "replace")))
+        failure = QuotaExceeded if exhausted else RuntimeError
         if provider == "Gemini API":
             try:
-                body = json.loads(error.read(16384))
+                body = json.loads(raw)
                 detail = body.get("error", {}) if isinstance(body, dict) else {}
                 message = detail.get("message", "") if isinstance(detail, dict) else ""
                 status = detail.get("status", "") if isinstance(detail, dict) else ""
-            except (OSError, ValueError):
+            except ValueError:
                 message = status = ""
-            finally:
-                error.close()
             if isinstance(message, str) and message.strip():
                 message = message.replace(key, "[redacted]") if key else message
                 status = f" {status}" if isinstance(status, str) and status.isascii() and status.replace("_", "").isalpha() else ""
-                raise RuntimeError(f"{provider} returned HTTP {error.code}{status}. {' '.join(message.split())[:500]}") from error
-        raise RuntimeError(
+                raise failure(f"{provider} returned HTTP {error.code}{status}. {' '.join(message.split())[:500]}") from error
+        raise failure(
             f"{provider} returned HTTP {error.code}. Check the API key, model access, and quota."
         ) from error
 
@@ -130,6 +143,22 @@ def compatible_base(provider, base_url):
 
 
 def list_models(provider, key="", *, base_url="", connect=False, cancel=None):
+    if provider == "OpenCode":
+        return opencode_models(connect=connect, cancel=cancel)
+    if provider == "OpenCode API":
+        result = api_request(provider, f"{OPENCODE_INFERENCE}/v1/models", key)
+        models = set()
+        for entry in result.get("data", []):
+            model = entry.get("id")
+            if not isinstance(model, str) or not model or entry.get("type", "chat") != "chat":
+                continue
+            prices = (entry.get("cost") or {}).get("text") or {}
+            free = all((prices.get(direction) or {}).get("price") == 0 for direction in ("input", "output"))
+            if not free and not model.endswith("-free"):
+                models.add(model)
+        return sorted(models)
+    if provider == "Claude Code":
+        return claude_account_models(connect=connect, cancel=cancel)
     if provider == "Gemini sign-in":
         return [AUTOMATIC_MODEL, *list_gemini_account_models(connect=connect, cancel=cancel)]
     if provider == "Codex":
@@ -338,6 +367,8 @@ def ask_api(provider, image, history, question, *, key=None, model=None, base_ur
         endpoint = f"{OPENAI_API}/responses"
     elif provider == "Claude":
         endpoint = f"{CLAUDE_API}/messages"
+    elif provider == "OpenCode API":
+        endpoint = f"{OPENCODE_INFERENCE}/openai/v1/chat/completions"
     else:
         endpoint = f"{compatible_base(provider, base_url)}/chat/completions"
     state = api_state
@@ -378,7 +409,22 @@ def ask_gemini_signed_in(image, history, question, *, model=None, client=None, c
     return ask_gemini_account(initial_prompt, get_image(), model=model)
 
 
+def ask_local_code(factory, image, history, question, *, model=None, client=None, conversation_id=0, attachment=None):
+    initial = f"{INSTRUCTIONS}\n\n{conversation(history, question, attachment)}"
+    agent = client if client is not None else factory()
+    try:
+        return agent.ask(conversation_id=conversation_id, turn=len(history), model=model,
+                         initial_prompt=initial, follow_up=conversation((), question, attachment),
+                         get_image=lambda: encode_image(image) if image is not None else None)
+    finally:
+        if client is None:
+            agent.close()
+
+
 PROVIDERS = {
     "Codex": ask_codex, "Gemini sign-in": ask_gemini_signed_in,
-    **{name: partial(ask_api, name) for name in ("Gemini API", "OpenAI API", "Claude", *COMPATIBLE_APIS, "Custom API")},
+    "Claude Code": partial(ask_local_code, ClaudeChat),
+    "OpenCode": partial(ask_local_code, OpenCodeChat),
+    **{name: partial(ask_api, name) for name in ("Gemini API", "OpenAI API", "Claude", "OpenCode API",
+                                               *COMPATIBLE_APIS, "Custom API")},
 }

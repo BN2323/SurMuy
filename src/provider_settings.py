@@ -183,12 +183,15 @@ class ProviderSettings:
                              "Paste your API key, then load models."))
         else:
             self.budget_form.pack_forget()
-            label = "Sign in with Google" if provider == "Gemini" else "Sign in with ChatGPT"
+            label = {"Gemini": "Sign in with Google", "Claude": "Sign in with Claude",
+                     "OpenCode": "OpenCode sign-in"}.get(
+                provider, "Sign in with ChatGPT")
             self.login_button.configure(text=label)
             self.login_button.pack(side="left", padx=(7, 0))
-            self.status.set("Checking your existing sign-in…" if provider == "Gemini" else
-                            "Use your local Codex sign-in, then load models.")
-            if provider == "Gemini":
+            messages = {"Gemini": "Checking your existing sign-in…", "Claude": "Checking your existing sign-in…",
+                        "OpenCode": "Connect a provider in OpenCode, then load models."}
+            self.status.set(messages.get(provider, "Use your local Codex sign-in, then load models."))
+            if provider in ("Gemini", "Claude"):
                 self.fetch_models()
         self.update_save_button()
 
