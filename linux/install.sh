@@ -15,7 +15,7 @@ for argument in "$@"; do
         --gesture) GESTURE=1 ;;
         -h|--help)
             echo "Usage: linux/install.sh [--shortcuts] [--ocr] [--gesture]"
-            echo "  --shortcuts  add GNOME keyboard shortcuts (Ctrl+Shift+Space, Ctrl+Shift+1/2/3, Ctrl+Shift+Q)"
+            echo "  --shortcuts  add GNOME keyboard shortcuts (Ctrl+Shift+Space, Ctrl+Shift+1/2/3/4, Ctrl+Shift+Q)"
             echo "  --ocr        with --shortcuts, also add the OCR watch keys (Ctrl+Alt+Q/W/V/S, F8)"
             echo "  --gesture    install the GNOME extension that mouse-gesture capture needs on Wayland"
             exit 0 ;;

@@ -13,11 +13,20 @@ from desktop import IS_WAYLAND, UI_FONT, semibold
 from vision_agents import ACCOUNT, AUTOMATIC_MODEL, PROVIDER_CHOICES
 
 SEARCH_AFTER = 8
+RADIUS = 20
+INSET_X, INSET_Y = 10, 3  # Keeps the labels clear of the rounded corners.
 VISIBLE_MODELS = 8
 
 
 def shorten(text, limit):
     return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def rounded_points(x1, y1, x2, y2, radius):
+    """Corner points for a smoothed polygon that draws as a rounded rectangle."""
+    r = radius
+    return (x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2,
+            x2 - r, y2, x1 + r, y2, x1, y2, x1, y2 - r, x1, y1 + r, x1, y1)
 
 
 def model_title(model):
@@ -42,24 +51,36 @@ class AgentPicker:
 
         colors = theme.colors
         field = colors.field
-        button = tk.Frame(parent, background=field, highlightthickness=1, cursor="hand2", takefocus=1,
-                          highlightbackground=colors.border, highlightcolor=colors.accent)
+        # A canvas draws the rounded outline that matches the other buttons; the
+        # labels sit on a frame inside it.
+        button = tk.Canvas(parent, background=colors.background, highlightthickness=0, borderwidth=0,
+                           cursor="hand2", takefocus=1)
         self.button = button
-        self.dot = tk.Canvas(button, width=10, height=10, background=field, highlightthickness=0)
+        self.fill = field
+        self.shape = button.create_polygon(0, 0, 0, 0, smooth=True, fill=field, outline=colors.border)
+        inner = tk.Frame(button, background=field)
+        self.inner = inner
+        self.inner_item = button.create_window(INSET_X, INSET_Y, anchor="nw", window=inner)
+        button.bind("<Configure>", self.draw_button)
+        inner.bind("<Configure>", lambda event: button.configure(
+            height=inner.winfo_reqheight() + 2 * INSET_Y), add="+")
+        button.bind("<FocusIn>", self.draw_button, add="+")
+        button.bind("<FocusOut>", self.draw_button, add="+")
+        self.dot = tk.Canvas(inner, width=10, height=10, background=field, highlightthickness=0)
         self.dot_mark = self.dot.create_oval(1, 1, 9, 9, fill=theme.colors.offline, outline="")
-        self.dot.pack(side="left", padx=(10, 8))
-        self.arrow = tk.Label(button, text="▾", background=field, foreground=colors.muted)
-        self.arrow.pack(side="right", padx=(4, 10))
-        text = tk.Frame(button, background=field)
-        text.pack(side="left", fill="x", expand=True, pady=2)
+        self.dot.pack(side="left", padx=(2, 8))
+        self.arrow = tk.Label(inner, text="▾", background=field, foreground=colors.muted)
+        self.arrow.pack(side="right", padx=(4, 2))
+        text = tk.Frame(inner, background=field)
+        text.pack(side="left", fill="x", expand=True)
         self.name = tk.Label(text, font=semibold(10), anchor="w", background=field,
                              foreground=colors.foreground)
         self.name.pack(fill="x")
         self.detail = tk.Label(text, font=(UI_FONT, 8), anchor="w", background=field,
                                foreground=colors.muted)
         self.detail.pack(fill="x")
-        self.button_parts = (button, self.dot, text, self.name, self.detail, self.arrow)
-        for widget in self.button_parts:
+        self.button_parts = (inner, self.dot, text, self.name, self.detail, self.arrow)
+        for widget in (button, *self.button_parts):
             widget.bind("<Button-1>", lambda event: self.toggle())
             widget.bind("<Enter>", lambda event: self.paint_button(theme.colors.row_hover))
             widget.bind("<Leave>", lambda event: self.paint_button(theme.colors.field))
@@ -71,13 +92,26 @@ class AgentPicker:
     # The button
 
     def paint_button(self, color):
+        self.fill = color
         for widget in self.button_parts:
             widget.configure(background=color)
+        self.draw_button()
+
+    def draw_button(self, _event=None):
+        button = self.button
+        width, height = button.winfo_width(), button.winfo_height()
+        if width < 4 or height < 4:
+            return
+        focused = button.focus_get() is button
+        button.coords(self.shape, *rounded_points(1, 1, width - 2, height - 2, RADIUS))
+        button.itemconfigure(self.shape, fill=self.fill,
+                             outline=theme.colors.accent if focused else theme.colors.border)
+        button.itemconfigure(self.inner_item, width=width - 2 * INSET_X, height=height - 2 * INSET_Y)
 
     def apply_theme(self):
         colors = theme.colors
+        self.button.configure(background=colors.background)
         self.paint_button(colors.field)
-        self.button.configure(highlightbackground=colors.border, highlightcolor=colors.accent)
         self.name.configure(foreground=colors.foreground)
         for label in (self.arrow, self.detail):
             label.configure(foreground=colors.muted)
@@ -293,12 +327,8 @@ class AgentPicker:
 
     def search_field(self, parent):
         colors = theme.colors
-        search = tk.Entry(parent, textvariable=self.search, font=(UI_FONT, 10),
-                          background=colors.field, foreground=colors.foreground,
-                          insertbackground=colors.foreground, relief="flat",
-                          highlightthickness=1, highlightbackground=colors.border,
-                          highlightcolor=colors.accent)
-        search.pack(fill="x", padx=6, pady=(0, 6), ipady=4)
+        search = ttk.Entry(parent, textvariable=self.search, font=(UI_FONT, 10), style="Composer.TEntry")
+        search.pack(fill="x", padx=6, pady=(0, 6), ipady=3)
         search.bind("<Down>", lambda event: self.listing.focus_set() if self.listing else None)
         search.bind("<Return>", lambda event: self.choose_model(first=True))
         hint = tk.Label(search, text="Search models", font=(UI_FONT, 10), background=colors.field,
@@ -309,7 +339,7 @@ class AgentPicker:
             if self.search.get():
                 hint.place_forget()
             else:
-                hint.place(x=6, rely=0.5, anchor="w")
+                hint.place(x=11, rely=0.5, anchor="w")
 
         trace = self.search.trace_add("write", update_hint)
         search.bind("<Destroy>", lambda event: self.search.trace_remove("write", trace), add="+")
@@ -345,8 +375,7 @@ class AgentPicker:
                                  activestyle="none", exportselection=False, font=(UI_FONT, 10),
                                  background=surface, foreground=colors.foreground,
                                  selectbackground=theme.colors.selected, selectforeground=colors.foreground,
-                                 relief="flat", borderwidth=0, highlightthickness=1,
-                                 highlightbackground=surface, highlightcolor=colors.accent)
+                                 relief="flat", borderwidth=0, highlightthickness=0)
             for model in self.model_items:
                 listing.insert("end", "  " + model_title(model))
             if len(self.model_items) > self.visible_models:

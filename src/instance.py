@@ -16,6 +16,7 @@ COMMANDS = {
     "region": "Drag a region and send it",
     "desktop": "Send the entire desktop",
     "repeat": "Capture and send the last region again",
+    "voice": "Ask a spoken question about the screen (again: send now)",
     "quit": "Quit SurMuy",
     "ocr-watch": "OCR: select a box and watch it",
     "ocr-manual": "OCR: select a box, read only on request",

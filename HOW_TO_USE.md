@@ -18,6 +18,7 @@ migration, the app uses the existing OCR process if it is already running.
 | **Ctrl + Shift + 1** | Drag a region on any monitor and release to send it. Esc cancels. |
 | **Ctrl + Shift + 2** | Send the entire desktop, including all monitors. |
 | **Ctrl + Shift + 3** | Capture and send the last selected region again. |
+| **Ctrl + Shift + 4** | Ask a question out loud; it continues the current chat. Press again to send at once; Esc cancels. |
 | **Ctrl + Shift + Space** | Open or hide the chat panel. Esc also hides the panel. |
 | **Ctrl + Shift + Q** | Quit SurMuy. **Capture → Quit SurMuy** does the same. |
 
@@ -49,6 +50,34 @@ Capture sends a PNG immediately to the selected provider. To ask a specific firs
 question, type it into the chat input before capturing. Otherwise the app asks the
 agent to answer the question shown or describe the image. Press Enter to ask a
 follow-up about the current screenshot. Each new capture starts a fresh chat.
+
+**Voice questions** let you ask out loud. Click the **microphone button** next to
+Send, or press **Ctrl+Shift+4** anywhere. SurMuy takes a screenshot of the whole
+desktop, then listens; the status line (or, with the panel hidden, a note in the
+corner) shows a level meter so you can see sound coming in. Ask your question and
+pause for about two seconds: SurMuy turns your words into text and sends them with
+the screenshot. Click the square (or press Ctrl+Shift+4) to send before the pause,
+or press Esc to cancel. Turn off **Capture → Send voice question when I pause** to
+send only when you click or press the key.
+
+Unlike a capture, a voice question **continues the current chat**: earlier
+questions and answers are kept, and each new screenshot joins the conversation.
+Asked from the open panel, the answer appears in the chat. Asked with Ctrl+Shift+4
+while the panel is hidden, it appears in the corner. For 4 seconds after a corner
+answer appears, Ctrl+Shift+4 is ignored so a late press cannot clear it. Turn off
+**Capture → Include screenshot with voice questions** to ask without a new screenshot.
+
+By default it hears both your **microphone** and the **computer's own sound**, so
+it can catch a question asked in a video call or a video. Change that under
+**Capture → Voice listens to**. Speech is turned into text on this PC with Whisper
+(the *small* model); audio is never saved or sent, only the text of your question.
+The first voice question downloads the model once (about 480 MB) to
+`%USERPROFILE%\.cache\huggingface`. **Capture → Voice language** is set to
+**Detect automatically**; choosing your language skips the detection and makes
+the text a little faster and more accurate, especially for short questions.
+If your voice is not heard, check that the microphone is not muted
+(**Settings → System → Sound → Input**, or the laptop's mic-mute key) and that
+Windows lets desktop apps use it (**Settings → Privacy & security → Microphone**).
 
 **Show answers in corner** is on by default in the **Capture** menu. After a
 capture, the chat stays hidden and the reply appears at the lower-right corner
@@ -147,7 +176,7 @@ linux/install.sh --shortcuts        # add --ocr to also bind the OCR watch keys
 The script lists any missing system packages (Tk, PyGObject, libsecret) with the
 install command for your distribution. It also creates `.venv/` and adds
 **SurMuy** to the app menu. With `--shortcuts` it adds GNOME keyboard shortcuts:
-Ctrl+Shift+Space, Ctrl+Shift+1/2/3 and Ctrl+Shift+Q. Change or remove them under
+Ctrl+Shift+Space, Ctrl+Shift+1/2/3/4 and Ctrl+Shift+Q. Change or remove them under
 Settings › Keyboard › Keyboard Shortcuts › Custom Shortcuts, or run
 `.venv/bin/python src/surmuy_ctl.py remove-shortcuts`.
 
@@ -168,7 +197,7 @@ To start or quit from a terminal:
 - Wayland doesn't let apps register global hotkeys. The shortcuts are desktop
   shortcuts that run `src/surmuy_ctl.py <command>`, which passes the command to
   the running app (or starts it). Commands: `show`, `toggle`, `region`,
-  `desktop`, `repeat`, `quit`, `ocr-watch`, `ocr-manual`, `ocr-reread`,
+  `desktop`, `repeat`, `voice`, `quit`, `ocr-watch`, `ocr-manual`, `ocr-reread`,
   `ocr-show`, `ocr-stop`. On other desktops, bind those commands in the desktop's
   own keyboard settings.
 - On GNOME Wayland with the SurMuy Pointer extension loaded, screenshots are

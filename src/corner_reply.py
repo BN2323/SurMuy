@@ -20,6 +20,8 @@ class CornerReply:
         self.root = root
         self.window = None
         self.timer = None
+        self.label = None
+        self.reposition = None
 
     def show(self, answer, point=None, *, copyable=True, show_copy=True, allow_paste=False,
              auto_close=True):
@@ -100,6 +102,7 @@ class CornerReply:
                              font=(UI_FONT, 11), padx=14, pady=9)
             label.pack(side="left", fill="both", expand=True)
             label.bind("<Button-1>", lambda event: self.dismiss())
+            self.label = label
 
         def position():
             window.update_idletasks()
@@ -150,9 +153,19 @@ class CornerReply:
             position()  # Place it before it maps so it does not flash at the top-left corner.
         window.deiconify()
         position()
+        self.reposition = position
         if auto_close:
             duration = max(8, min(24, 5 + len(text) // 16))
             self.timer = self.root.after(duration * 1000, self.expire)
+
+    def set_text(self, text):
+        """Change the words of a plain notice in place, without rebuilding it."""
+        if self.window is None or self.label is None:
+            return False
+        if self.label.cget("text") != text:
+            self.label.configure(text=text)
+            self.reposition()
+        return True
 
     def expire(self):
         self.timer = None
@@ -165,6 +178,8 @@ class CornerReply:
         if self.window is not None:
             self.window.destroy()
             self.window = None
+            self.label = None
+            self.reposition = None
 
 
 def looks_like_python(text):

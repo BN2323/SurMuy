@@ -28,6 +28,7 @@ SHORTCUTS = {
     "region": "<Primary><Shift>1",
     "desktop": "<Primary><Shift>2",
     "repeat": "<Primary><Shift>3",
+    "voice": "<Primary><Shift>4",
     "quit": "<Primary><Shift>q",
 }
 OCR_SHORTCUTS = {

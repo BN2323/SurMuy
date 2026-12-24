@@ -3,6 +3,9 @@ mss
 psutil
 pygments
 pdfminer.six
+numpy
+soundcard
+faster-whisper
 
 # Windows only
 pywin32; sys_platform == "win32"

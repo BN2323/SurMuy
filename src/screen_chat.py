@@ -45,6 +45,7 @@ from provider_settings import ProviderSettings, load_preferences, save_preferenc
 from quota import is_quota_error
 from read_screen import capture
 from screen_tone import is_light, sample_monitor
+from voice import DRAFT_SILENCE, LANGUAGES, RATE, SOURCES, Draft, Transcriber, VoiceRecorder
 from reply_format import FencedCode, reply_spans
 from vision_agents import ACCOUNT, API_BACKENDS, API_KEY, AUTOMATIC_MODEL, PROVIDER_CHOICES, PROVIDERS, list_models
 from window_chrome import center_dialog, color_caption, modal_grab, set_icon, set_tool_window, use_native_caption
@@ -124,8 +125,8 @@ class MessageBubble(tk.Canvas):
         for widget in (self, self.body):
             widget.bind("<MouseWheel>", self.scroll_transcript)
             # X11 reports wheel turns as buttons 4 and 5.
-            widget.bind("<Button-4>", lambda event: self.scroll_lines(-3))
-            widget.bind("<Button-5>", lambda event: self.scroll_lines(3))
+            widget.bind("<Button-4>", lambda _event=None: self.scroll_lines(-3))
+            widget.bind("<Button-5>", lambda _event=None: self.scroll_lines(3))
         self.apply_theme()
         self.fit_width(transcript.winfo_width())
 
@@ -166,6 +167,19 @@ def rounded_control(root, fill, outline):
     return ImageTk.PhotoImage(tile.resize((24, 24), Image.Resampling.LANCZOS), master=root)
 
 
+ICON_BUTTON = 42  # Every square icon button is this wide, so the rows line up.
+
+
+def place_square(button, side, padx=0):
+    """Pack an icon button into a fixed-width slot as tall as its row."""
+    slot = ttk.Frame(button.master, width=ICON_BUTTON)
+    slot.pack(side=side, fill="y", padx=padx)
+    slot.pack_propagate(False)
+    button.pack(in_=slot, fill="both", expand=True)
+    button.lift(slot)  # The slot was made after the button and would cover it.
+    return slot
+
+
 def style_buttons(root, style):
     colors = theme.colors
     images = []
@@ -183,7 +197,7 @@ def style_buttons(root, style):
             backgrounds = []
             edge = fill if fill == colors.accent else colors.border
             for color, outline in ((fill, edge), (hover, colors.border), (pressed, colors.border),
-                                   (fill, colors.accent), (colors.surface, colors.surface)):
+                                   (fill, colors.accent), (colors.surface, colors.border)):
                 backgrounds.append(rounded_control(root, color, outline))
             normal, active, down, focus, disabled = backgrounds
             images.extend(backgrounds)
@@ -203,12 +217,12 @@ def style_buttons(root, style):
     style.configure("Icon.TButton", padding=(5, 2), font=(SYMBOL_FONT, 12))
     style.configure("Small.Icon.TButton", padding=(2, 0), font=(SYMBOL_FONT, 9))
     style.configure("Send.Accent.TButton", padding=(6, 2), font=(SYMBOL_FONT, 12))
+    style.configure("PinOn.Accent.TButton", padding=(5, 2), font=(SYMBOL_FONT, 12))
     style.configure("Compact.Quiet.TButton", padding=(6, 4), font=semibold(9))
     for name in ("Provider.TMenubutton", "Capture.TMenubutton"):
         style.configure(name, padding=(6, 4), font=semibold(9))
     style.configure("Capture.TMenubutton", padding=(7, 4), font=semibold(10))
     style.configure("CaptureMain.Accent.TButton", padding=(12, 4))
-    style.configure("NewChat.Icon.TButton", font=(UI_FONT, 15))
     style.layout("Link.TMenubutton", [("Menubutton.padding", {"sticky": "nsew", "children": [
         ("Menubutton.label", {"sticky": "nsew"})]})])
     style.configure("Link.TMenubutton", padding=(2, 3), foreground=theme.colors.muted, background=theme.colors.background,
@@ -296,6 +310,21 @@ def configure_styles(root):
         ]}),
     ]})])
     style.configure("Composer.TEntry", padding=(10, 4), insertcolor=colors.foreground, insertwidth=2)
+    # Plain entries and dropdowns get the same rounded field, so no control has sharp corners.
+    style.layout("TEntry", [(field, {"sticky": "nsew", "children": [
+        ("Entry.padding", {"sticky": "nsew", "children": [
+            ("Entry.textarea", {"sticky": "nsew"}),
+        ]}),
+    ]})])
+    style.layout("TCombobox", [(field, {"sticky": "nsew", "children": [
+        ("Combobox.downarrow", {"side": "right", "sticky": "ns"}),
+        ("Combobox.padding", {"sticky": "nsew", "children": [
+            ("Combobox.textarea", {"sticky": "nsew"}),
+        ]}),
+    ]})])
+    style.configure("TCombobox", padding=(9, 6), arrowsize=13, bordercolor=colors.field)
+    style.map("TCombobox", bordercolor=[("focus", colors.field)],
+              background=[("active", colors.field), ("pressed", colors.field)])
     style.configure("ComposerHint.TLabel", background=colors.field, foreground=colors.muted)
     return images
 
@@ -446,6 +475,22 @@ class ScreenChat:
         self.corner_copy = tk.BooleanVar(value=True)
         self.corner_paste = tk.BooleanVar(value=False)
         self.corner_reply = CornerReply(root)
+        self.voice = None
+        self.voice_timer = None
+        self.voice_draft = None
+        self.voice_hotkey = None
+        self.voice_image = None
+        self.voice_in_panel = False
+        self.voice_notice = ""
+        self.answer_shown_at = -1e9
+        self.transcriber = Transcriber()
+        self.voice_on_pause = tk.BooleanVar(value=self.read_preference("voice_on_pause", True))
+        self.voice_screenshot = tk.BooleanVar(value=self.read_preference("voice_screenshot", True))
+        self.keep_open = tk.BooleanVar(value=self.read_preference("keep_open", False))
+        source = self.read_preference("voice_source", "both")
+        self.voice_source = tk.StringVar(value=source if source in SOURCES else "both")
+        language = self.read_preference("voice_language", "auto")
+        self.voice_language = tk.StringVar(value=language if language in LANGUAGES else "auto")
         self.status = tk.StringVar(value="")
         root.withdraw()
         root.title("SurMuy")
@@ -463,6 +508,7 @@ class ScreenChat:
         self.button_images = configure_styles(root)
         root.bind_all("<ButtonPress>", hide_all_tips, add="+")
         root.bind("<Unmap>", hide_all_tips, add="+")
+        root.bind("<Map>", self.restore_on_top, add="+")
         root.bind("<FocusOut>", hide_all_tips, add="+")
         panel = ttk.Frame(root, padding=(12, 9, 12, 8))
         panel.pack(fill="both", expand=True)
@@ -472,10 +518,10 @@ class ScreenChat:
         capture_main = ttk.Button(header, textvariable=self.capture_label, width=0,
                                   style="CaptureMain.Accent.TButton",
                                   command=lambda: self.start_capture("select"))
-        capture_main.pack(side="left")
+        capture_main.pack(side="left", fill="y")
         add_tooltip(capture_main, "Capture a region  ·  Ctrl+Shift+1")
         capture_box = ttk.Menubutton(header, text="▾", width=0, style="Capture.TMenubutton")
-        capture_box.pack(side="left", padx=(2, 0))
+        capture_box.pack(side="left", fill="y", padx=(2, 0))
         capture_menu = tk.Menu(capture_box, tearoff=False)
         capture_box.configure(menu=capture_menu)
         for title, mode, key in (("Capture region", "select", "Ctrl+Shift+1"),
@@ -483,6 +529,22 @@ class ScreenChat:
                                  ("Repeat region", "repeat", "Ctrl+Shift+3")):
             capture_menu.add_command(label=title, accelerator=key,
                                      command=lambda mode=mode: self.start_capture(mode))
+        capture_menu.add_command(label="Voice question", accelerator="Ctrl+Shift+4",
+                                 command=self.toggle_voice)
+        voice_sources = tk.Menu(capture_menu, tearoff=False)
+        capture_menu.add_cascade(label="Voice listens to", menu=voice_sources)
+        for value, label in SOURCES.items():
+            voice_sources.add_radiobutton(label=label, value=value, variable=self.voice_source,
+                                          command=self.save_app_preferences)
+        capture_menu.add_checkbutton(label="Send voice question when I pause", variable=self.voice_on_pause,
+                                     command=self.save_app_preferences)
+        capture_menu.add_checkbutton(label="Include screenshot with voice questions",
+                                     variable=self.voice_screenshot, command=self.save_app_preferences)
+        voice_languages = tk.Menu(capture_menu, tearoff=False)
+        capture_menu.add_cascade(label="Voice language", menu=voice_languages)
+        for value, label in LANGUAGES.items():
+            voice_languages.add_radiobutton(label=label, value=value, variable=self.voice_language,
+                                            command=self.save_app_preferences)
         capture_menu.add_separator()
         mouse_capture = tk.BooleanVar(root, value=False)
         gesture_shape = tk.StringVar(root, value="Circle")
@@ -612,14 +674,17 @@ class ScreenChat:
 
         settings_button = ttk.Button(header, text="⚙", width=2, style="Icon.TButton",
                                      command=self.open_settings)
-        settings_button.pack(side="right")
+        place_square(settings_button, "right")
         add_tooltip(settings_button, "AI settings and models")
-        self.new_chat_button = ttk.Button(header, text="+", width=2, style="NewChat.Icon.TButton",
+        self.new_chat_button = ttk.Button(header, width=2, style="Icon.TButton",
                                           command=self.new_chat)
-        self.new_chat_button.pack(side="right", padx=(0, 4))
+        place_square(self.new_chat_button, "right", (0, 4))
         add_tooltip(self.new_chat_button, "New chat  ·  Ctrl+N")
+        self.pin_button = ttk.Button(header, width=2, style="Icon.TButton", command=self.toggle_keep_open)
+        place_square(self.pin_button, "right", (0, 4))
+        add_tooltip(self.pin_button, "Keep the panel open and on top until you close it")
         self.agent_picker = AgentPicker(header, self)
-        self.agent_picker.button.pack(side="left", fill="x", expand=True, padx=(8, 6))
+        self.agent_picker.button.pack(side="left", fill="both", expand=True, padx=(8, 6))
         self.provider.trace_add("write", self.update_provider_labels)
         self.update_provider_labels()
         self.ocr_status = tk.StringVar(value="Starting OCR…")
@@ -678,8 +743,10 @@ class ScreenChat:
                                  InlineMenu(chat_files, self.session_menu)]
         ttk.Label(health, textvariable=self.status, style="Muted.TLabel").pack(side="left")
         footer.columnconfigure(1, weight=1)
+        for column in (0, 2, 3):
+            footer.columnconfigure(column, minsize=ICON_BUTTON, uniform="icon")
         self.attachment_row = ttk.Frame(footer)
-        self.attachment_row.grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 3))
+        self.attachment_row.grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 3))
         self.attachment_row.grid_remove()
         self.attachment_label = ttk.Label(self.attachment_row, style="Muted.TLabel")
         self.attachment_label.pack(side="left", padx=(2, 6))
@@ -702,7 +769,12 @@ class ScreenChat:
         self.bind_hold_to_paste()
         self.send_button = ttk.Button(footer, text="Send", compound="none", width=2,
                                       style="Send.Accent.TButton", command=self.send_message)
-        self.send_button.grid(row=1, column=2, sticky="nsew", padx=(6, 0))
+        self.send_button.grid(row=1, column=3, sticky="nsew", padx=(6, 0))
+        self.voice_button_listening = False
+        self.voice_button = ttk.Button(footer, width=2, style="Icon.TButton",
+                                       command=lambda: self.toggle_voice(clicked=True))
+        self.voice_button.grid(row=1, column=2, sticky="nsew", padx=(6, 0))
+        add_tooltip(self.voice_button, "Ask out loud  ·  Ctrl+Shift+4  ·  click again to send")
         add_tooltip(self.send_button, "Send message  ·  Enter")
         self.question_text.trace_add("write", self.update_send_button)
         self.update_send_button()
@@ -738,6 +810,58 @@ class ScreenChat:
             icons.append(ImageTk.PhotoImage(plane.resize((18, 18), Image.Resampling.LANCZOS), master=self.root))
         self.send_button.configure(image=(icons[0], "disabled", icons[1]))
         self.send_icons = icons
+        mic, stop = Image.new("RGBA", (72, 72)), Image.new("RGBA", (72, 72))
+        draw = ImageDraw.Draw(mic)
+        draw.rounded_rectangle((25, 5, 47, 44), radius=11, fill=colors.foreground)
+        draw.arc((14, 16, 58, 54), 0, 180, fill=colors.foreground, width=5)
+        draw.line((36, 54, 36, 65), fill=colors.foreground, width=5)
+        draw.line((24, 66, 48, 66), fill=colors.foreground, width=5)
+        ImageDraw.Draw(stop).rounded_rectangle((17, 17, 55, 55), radius=7, fill=colors.accent)
+        self.voice_icons = [ImageTk.PhotoImage(icon.resize((18, 18), Image.Resampling.LANCZOS), master=self.root)
+                            for icon in (mic, stop)]
+        self.set_voice_button(self.voice_button_listening)
+        self.pin_icons = []
+        for color in (colors.muted, colors.on_accent):
+            pin = Image.new("RGBA", (72, 72))
+            draw = ImageDraw.Draw(pin)
+            draw.rounded_rectangle((24, 6, 48, 34), radius=6, fill=color)
+            draw.rounded_rectangle((14, 32, 58, 42), radius=4, fill=color)
+            draw.line((36, 42, 36, 68), fill=color, width=5)
+            self.pin_icons.append(ImageTk.PhotoImage(pin.resize((18, 18), Image.Resampling.LANCZOS),
+                                                     master=self.root))
+        self.apply_keep_open()
+        plus = Image.new("RGBA", (72, 72))
+        draw = ImageDraw.Draw(plus)
+        draw.rounded_rectangle((33, 12, 39, 60), radius=3, fill=colors.foreground)
+        draw.rounded_rectangle((12, 33, 60, 39), radius=3, fill=colors.foreground)
+        self.new_chat_icon = ImageTk.PhotoImage(plus.resize((18, 18), Image.Resampling.LANCZOS), master=self.root)
+        self.new_chat_button.configure(image=self.new_chat_icon)
+
+    def restore_on_top(self, event):
+        """Windows can drop the on-top state when the panel is hidden and shown again."""
+        if event.widget is self.root and self.keep_open.get():
+            self.root.attributes("-topmost", False)
+            self.root.attributes("-topmost", True)
+
+    def toggle_keep_open(self):
+        self.keep_open.set(not self.keep_open.get())
+        self.apply_keep_open()
+        self.save_app_preferences()
+        self.status.set("Panel stays open and on top until you close it" if self.keep_open.get()
+                        else "Panel hides after captures and with Esc")
+
+    def apply_keep_open(self):
+        """A kept-open panel floats above other apps and is not hidden by Esc or captures."""
+        keep = self.keep_open.get()
+        # Pinned, the button is filled with the accent color so it is plainly on.
+        self.pin_button.configure(image=self.pin_icons[1 if keep else 0],
+                                  style="PinOn.Accent.TButton" if keep else "Icon.TButton")
+        self.root.attributes("-topmost", keep)
+
+    def set_voice_button(self, listening):
+        """The mic button turns into a stop square while a question is being heard."""
+        self.voice_button_listening = listening
+        self.voice_button.configure(image=self.voice_icons[1 if listening else 0])
 
     def set_light(self, light):
         self.pending_tone = None
@@ -793,7 +917,10 @@ class ScreenChat:
         self.corner_reply.show(message, point, **options)
 
     def escape(self, _event=None):
-        """Esc closes an open menu first; only otherwise does it hide the chat."""
+        """Esc cancels a voice question or closes an open menu; only otherwise does it hide the chat."""
+        if self.voice is not None:
+            self.cancel_voice()
+            return "break"
         if InlineMenu.close_open():
             return "break"
         if self.agent_picker.popup is not None:
@@ -809,7 +936,8 @@ class ScreenChat:
             for menu in open_menus:
                 self.root.tk.call("tk::MenuUnpost", str(menu))
             return "break"
-        self.root.withdraw()
+        if not self.keep_open.get():
+            self.root.withdraw()
         return "break"
 
     def settings_open(self):
@@ -1206,6 +1334,11 @@ class ScreenChat:
                 "auto_save_new": self.auto_save_new.get(),
                 "theme": self.theme_choice.get(),
                 "auto_switch": self.auto_switch.get(),
+                "voice_source": self.voice_source.get(),
+                "voice_language": self.voice_language.get(),
+                "voice_on_pause": self.voice_on_pause.get(),
+                "voice_screenshot": self.voice_screenshot.get(),
+                "keep_open": self.keep_open.get(),
             })
         except OSError:
             self.status.set("Could not save preferences.")
@@ -1541,7 +1674,8 @@ class ScreenChat:
             self.reset_chat(image)
             question = self.capture_prompt()
             self.question.delete(0, "end")
-            corner = self.show_corner_replies.get()
+            # A kept-open panel comes back after the capture and answers in the chat.
+            corner = self.show_corner_replies.get() and not (self.keep_open.get() and was_visible)
             region = self.region if mode in ("select", "repeat") else None
             point = (region[0] + region[2] // 2, region[1] + region[3] // 2) if region else None
             self.send(question, corner=corner, point=point)
@@ -1554,8 +1688,8 @@ class ScreenChat:
             if restore_chat:
                 self.root.deiconify()
 
-    def capture_prompt(self):
-        question = self.question.get().strip()
+    def capture_prompt(self, question=None):
+        question = (self.question.get() if question is None else question).strip()
         response = self.capture_response.get()
         code_commands = {"code", "write code", "do the code"}
         if (question.casefold() in code_commands or
@@ -1626,6 +1760,210 @@ class ScreenChat:
         overlay.bind("<Escape>", lambda event: overlay.destroy())
         self.root.wait_window(overlay)
         return selection
+
+    def toggle_voice(self, clicked=False):
+        """The mic button or Ctrl+Shift+4: start listening for a spoken question, or send it now."""
+        if self.voice is not None:
+            self.finish_voice()
+            return
+        if self.busy or self.capturing or self.settings_open() or self.chat_file_dialog:
+            return
+        # A late press meant to send the last question must not wipe out its answer.
+        if not clicked and time.monotonic() - self.answer_shown_at < ANSWER_GRACE:
+            return
+        if self.capture_response.get() != "Attach only" and not self.provider_ready(self.provider.get()):
+            self.show()
+            self.open_settings()
+            return
+        self.capturing = True
+        self.corner_reply.dismiss()
+        # Asked from the open panel, the question and answer stay in the chat;
+        # asked with the panel hidden, they use the corner like a capture.
+        self.voice_in_panel = self.root.state() != "withdrawn"
+        self.set_voice_button(True)
+        if self.voice_screenshot.get():
+            self.root.withdraw()
+            self.root.after(110, self.begin_voice)
+        else:
+            self.begin_voice()
+
+    def begin_voice(self):
+        try:
+            # The screenshot is taken when the question starts, while it is still on screen.
+            self.voice_image = capture(0, None) if self.voice_screenshot.get() else None
+            if self.voice_in_panel:
+                self.root.deiconify()
+            self.voice = VoiceRecorder(self.voice_source.get())
+        except Exception as error:
+            self.end_voice(f"Voice question failed: {error}")
+            return
+        self.voice_notice = ""
+        threading.Thread(target=self.load_voice_model, daemon=True).start()
+        if IS_WINDOWS:
+            self.voice_hotkey = keyboard.add_hotkey("esc", self.events.put, args=((self.cancel_voice, ()),))
+        self.show_listening()
+        self.voice_timer = self.root.after(100, self.poll_voice)
+
+    def load_voice_model(self):
+        """Load Whisper while the question is spoken, so transcribing can start at once."""
+        try:
+            self.transcriber.load(self.notify_voice)
+        except Exception:
+            pass  # Transcribing tries again and reports the problem.
+
+    def notify_voice(self, message):
+        self.events.put((self.show_voice_notice, (message,)))
+
+    def show_voice_notice(self, message):
+        self.voice_notice = message
+        self.status.set(message)
+        if self.voice is None and self.capturing and not self.voice_in_panel:
+            self.corner_reply.set_text(f"{message}\nThen transcribing…")
+
+    def voice_meter(self):
+        voice = self.voice
+        bars = min(5, round(voice.level / 0.02)) if voice is not None else 0
+        state = "Hearing you" if voice is not None and voice.heard else "Listening"
+        return f"🎙 {state}   {'●' * bars}{'○' * (5 - bars)}"
+
+    def listening_text(self):
+        on_pause = self.voice_on_pause.get()
+        keys = "Ctrl+Shift+4 sends now" if on_pause else "Press Ctrl+Shift+4 when you're done"
+        if IS_WINDOWS:
+            keys += " · Esc cancels"
+        lines = [self.voice_meter(),
+                 "Ask your question; it sends when you pause." if on_pause else "Ask your question.", keys]
+        if self.voice_notice:
+            lines.append(self.voice_notice)
+        return "\n".join(lines)
+
+    def show_listening(self):
+        if self.voice_in_panel:
+            hint = "pause or click the square to send" if self.voice_on_pause.get() else "click the square to send"
+            self.status.set(self.voice_notice or f"{self.voice_meter()}  ·  {hint}")
+        elif not self.corner_reply.set_text(self.listening_text()):
+            self.show_corner(self.listening_text(), None, copyable=False, auto_close=False)
+
+    def poll_voice(self):
+        self.voice_timer = None
+        voice = self.voice
+        if voice is None:
+            return
+        if voice.failed:
+            self.cancel_voice("Could not record. " + "; ".join(voice.errors))
+            return
+        if voice.finished(self.voice_on_pause.get()):
+            self.finish_voice()
+            return
+        draft = self.voice_draft
+        # A draft overtaken by more speech is not restarted until it has finished,
+        # so drafts never queue up behind each other.
+        if voice.quiet_for() >= DRAFT_SILENCE and (draft is None or (
+                draft.spoken_until != voice.last_speech and draft.done.is_set())):
+            self.voice_draft = Draft(self.transcriber, voice.snapshot(), self.voice_language.get(),
+                                     self.notify_voice, voice.last_speech)
+        self.show_listening()
+        self.voice_timer = self.root.after(100, self.poll_voice)
+
+    def stop_listening(self):
+        if self.voice_timer is not None:
+            self.root.after_cancel(self.voice_timer)
+            self.voice_timer = None
+        if self.voice_hotkey is not None:
+            keyboard.remove_hotkey(self.voice_hotkey)
+            self.voice_hotkey = None
+        voice, self.voice = self.voice, None
+        return voice
+
+    def take_voice_draft(self, voice):
+        """The draft transcription, if the speaker said nothing after it started."""
+        draft, self.voice_draft = self.voice_draft, None
+        if draft is not None and draft.spoken_until == voice.last_speech:
+            return draft
+        return None
+
+    def finish_voice(self):
+        voice = self.stop_listening()
+        if voice is None:
+            return
+        heard = voice.heard
+        audio = voice.stop()
+        draft = self.take_voice_draft(voice)
+        if not heard or audio.size < RATE // 3:
+            self.end_voice("No speech heard. Check that the microphone is not muted, then try again.")
+            return
+        message = (f"{self.voice_notice}\nThen transcribing…" if self.voice_notice and
+                   self.transcriber.model is None else "Transcribing…")
+        if self.voice_in_panel:
+            self.status.set(message.replace("\n", " "))
+        else:
+            self.show_corner(message, None, copyable=False, auto_close=False)
+        language = self.voice_language.get()
+
+        def transcribe():
+            try:
+                if draft is not None:
+                    draft.done.wait()
+                if draft is not None and draft.error is None:
+                    text = draft.text
+                else:
+                    text = self.transcriber.transcribe(audio, language, self.notify_voice)
+            except Exception as error:
+                self.events.put((self.end_voice, (f"Could not transcribe: {error}",)))
+            else:
+                self.events.put((self.ask_voice_question, (text,)))
+
+        threading.Thread(target=transcribe, daemon=True).start()
+
+    def cancel_voice(self, message=None):
+        voice = self.stop_listening()
+        if voice is not None:
+            self.voice_draft = None
+            threading.Thread(target=voice.stop, daemon=True).start()
+            self.corner_reply.dismiss()
+            self.end_voice(message or "Voice question cancelled.")
+
+    def end_voice(self, message=None):
+        self.capturing = False
+        self.voice_image = None
+        self.voice_notice = ""
+        self.set_voice_button(False)
+        if message:
+            self.status.set(message)
+        if self.voice_in_panel:
+            self.corner_reply.dismiss()
+            self.root.deiconify()
+        elif message:
+            self.show_corner(message, None, copyable=False)
+        else:
+            self.corner_reply.dismiss()
+
+    def ask_voice_question(self, text):
+        image, self.voice_image = self.voice_image, None
+        self.voice_notice = ""
+        if not text:
+            self.end_voice("Didn't catch a question. Try again.")
+            return
+        self.capturing = False
+        self.set_voice_button(False)
+        if self.capture_response.get() == "Attach only":
+            if image is not None:
+                self.set_attachment("Screenshot", image=image)
+            self.question.delete(0, "end")
+            self.question.insert(0, text)
+            self.status.set("Screenshot attached" if image is not None else "Question typed in")
+            self.show()
+            return
+        # Unlike a capture, a voice question continues the chat: the new screenshot
+        # joins the conversation and earlier turns are kept.
+        if image is not None:
+            self.set_attachment("Screenshot", image=image)
+        corner = not self.voice_in_panel and self.show_corner_replies.get()
+        if corner:
+            self.show_corner(f"\u201c{text}\u201d\nThinking…", None, copyable=False, auto_close=False)
+        self.send(text, corner=corner)
+        if self.voice_in_panel or not corner:
+            self.root.deiconify()
 
     def send_message(self):
         question = self.question.get().strip()
@@ -1733,6 +2071,7 @@ class ScreenChat:
             self.question.insert(0, question)
         if corner and self.root.state() == "withdrawn":
             self.show_corner(f"{provider} request failed. Open chat for details.", point)
+            self.answer_shown_at = time.monotonic()
 
     def show_answer(self, provider, question, answer, corner, point, requested):
         self.clear_pending_reply()
@@ -1751,6 +2090,7 @@ class ScreenChat:
             self.show_corner(answer, point, show_copy=self.corner_copy.get(),
                              allow_paste=self.corner_paste.get(),
                              auto_close=self.corner_auto_close.get())
+            self.answer_shown_at = time.monotonic()
         if self.session_path is not None:
             try:
                 self.save_session_file(self.session_path)
@@ -1809,6 +2149,7 @@ def open_app_mutex(kernel, build_name, show_event):
         time.sleep(0.15)
 
 
+ANSWER_GRACE = 4  # Seconds after a corner answer appears when Ctrl+Shift+4 is ignored.
 CAPTURE_COMMANDS = {"region": "select", "desktop": "desktop", "repeat": "repeat"}
 
 
@@ -1884,6 +2225,8 @@ def run_chat(show_requested, commands=None, start_command=None):
             chat.toggle()
         elif command in CAPTURE_COMMANDS:
             chat.start_capture(CAPTURE_COMMANDS[command])
+        elif command == "voice":
+            chat.toggle_voice()
         elif command == "quit":
             root.quit()
         elif command.startswith("ocr-"):
@@ -1913,6 +2256,7 @@ def run_chat(show_requested, commands=None, start_command=None):
                 ord("1"): ("1", lambda: chat.events.put((chat.start_capture, ("select",)))),
                 ord("2"): ("2", lambda: chat.events.put((chat.start_capture, ("desktop",)))),
                 ord("3"): ("3", lambda: chat.events.put((chat.start_capture, ("repeat",)))),
+                ord("4"): ("4", lambda: chat.events.put((chat.toggle_voice, ()))),
             }
             tray = ReaderTray(ICON_FILE, lambda: chat.events.put((chat.show, ())),
                               lambda: chat.events.put((root.quit, ())), hotkeys)
@@ -1934,7 +2278,7 @@ def run_chat(show_requested, commands=None, start_command=None):
         root.after(150, check_launcher)
         root.after_idle(chat.load_model_catalog)
         chat.show()
-        if start_command in CAPTURE_COMMANDS:
+        if start_command in CAPTURE_COMMANDS or start_command == "voice":
             root.after(400, handle_command, start_command)
         root.mainloop()
     finally:
@@ -2060,6 +2404,6 @@ if __name__ == "__main__":
         run_ocr_worker(sys.argv[2])
     else:
         arguments = argparse.ArgumentParser(description="SurMuy screenshot chat.")
-        arguments.add_argument("--command", choices=("show", "toggle", *CAPTURE_COMMANDS),
+        arguments.add_argument("--command", choices=("show", "toggle", *CAPTURE_COMMANDS, "voice"),
                                help="Run this action once the app is open (Linux).")
         main(arguments.parse_args().command)
